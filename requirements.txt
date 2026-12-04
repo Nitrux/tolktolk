@@ -1,0 +1,8 @@
+Babel==2.17.0
+polib==1.2.0
+ctranslate2==4.9.1
+sentencepiece==0.2.1
+sacremoses==0.1.1
+subword-nmt==0.3.8
+PySide6-Essentials==6.12.1
+defusedxml==0.7.1

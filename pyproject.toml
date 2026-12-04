@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tolktolk"
+description = "Generate local translations for Nitrux MauiKit applications"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "BSD-3-Clause"
+authors = [{name = "Uri Herrera", email = "uri_herrera@nxos.org"}]
+classifiers = ["Programming Language :: Python :: 3", "Operating System :: POSIX :: Linux"]
+dynamic = ["dependencies", "version"]
+
+[project.scripts]
+tolktolk = "tolktolk.main:entrypoint"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tolktolk*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tolktolk = ["templates/*.cmake", "templates/*.cpp"]
+
+[tool.setuptools.dynamic]
+version = {attr = "tolktolk.__version__"}
+dependencies = {file = ["requirements.txt"]}
