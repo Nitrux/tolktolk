@@ -64,10 +64,32 @@ SOURCE_SUFFIXES = {'.cpp', '.cc', '.cxx', '.h', '.hpp', '.qml', '.js'}
 # Preserve formatting tokens byte for byte, including Qt and printf placeholders.
 PROTECTED = re.compile(
     r'https?://[^\s<>"\']+|<[^>]+>|&(?:#\d+|#x[\da-fA-F]+|\w+);|'
-    r'%(?:(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?'
-    r'[hljztL]*[diuoxXfFeEgGaAcsp]|L?[1-9]\d*|L?n|%)|'
-    r'\{[^{}]*\}|`[^`]*`|[\n\r\t]|&|\|'
+    r'%(?:\d+\$[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hljztL]*[diuoxXfFeEgGaAcsp]|'
+    r'L?[1-9]\d*|L?n)|'
+    r'(?<!\d)%(?:[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hljztL]*[diuoxXfFeEgGaAcsp]|%)|'
+    r'\{[^{}]*\}|`[^`]*`|[\n\r\t]|&|\||%'
 )
+INVALID_XML = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
+
+
+class TranslationError(ValueError):
+    """A model response that must remain unpublished and eligible for retry."""
+
+
+def normalize_formatting(source, result):
+    """Remove model-added code quotes around text copied verbatim from the source."""
+    def unquote(match):
+        quoted, text = match.group(), match.group(1)
+        return text if quoted not in source and text in source else quoted
+
+    return re.sub(r'`([^`\n]+)`', unquote, result)
+
+
+def invalid_translation(source, result):
+    return (bool(INVALID_XML.search(result))
+            or Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result)))
+
+
 KEYWORDS = [
     'i18n:1', 'i18nc:1c,2', 'i18np:1,2', 'i18ncp:1c,2,3',
     'i18nd:2', 'i18ndc:2c,3', 'i18ndp:2,3', 'i18ndcp:2c,3,4',
@@ -454,7 +476,7 @@ class Translations:
         records = self._records(comment)
         if records:
             owned = [record for record in records if record[0] == digest]
-            invalid_format = Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+            invalid_format = invalid_translation(source, result)
             invalid_name = self.is_project_name(source) and result != source
             return bool(owned) and ([digest, key] not in owned or invalid_format or invalid_name)
         current = self.db.execute(
@@ -462,7 +484,7 @@ class Translations:
             (language, key, source),
         ).fetchone()
         if current is not None and current[0] == result:
-            return (Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+            return (invalid_translation(source, result)
                     or (self.is_project_name(source) and result != source))
         legacy_context = context.split('\x1f', 1)[0]
         legacy = self.db.execute(
@@ -495,7 +517,8 @@ class Translations:
 
     def translate(self, source, language, context=''):
         """Translate with UI context, caching by model, locale, and context fingerprint."""
-        if not source.strip() or self.is_project_name(source):
+        if (not source.strip() or self.is_project_name(source)
+                or (self.contextual and not any(char.isalpha() for char in PROTECTED.sub('', source)))):
             return source
         cache_context = self.cache_context(source, language, context)
         row = self.db.execute(
@@ -503,17 +526,26 @@ class Translations:
             (language, cache_context, source),
         ).fetchone()
         if (row and not untranslated_prose(source, row[0], language)
-                and Counter(PROTECTED.findall(source)) == Counter(PROTECTED.findall(row[0]))):
+                and not invalid_translation(source, row[0])):
             return row[0]
         translate = self.models.ensure(language)
         if translate is None:
             result = source
         elif self.contextual:
             reference = self.reference(source, context)
-            result = self.models.translate_context(source, language, reference)
-            if (Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+            result = normalize_formatting(source, self.models.translate_context(source, language, reference))
+            if (invalid_translation(source, result)
                     or untranslated_prose(source, result, language)):
-                result = self.models.translate_context(source, language, reference, repair=True)
+                result = normalize_formatting(source, self.models.translate_context(
+                    source, language, reference, repair=True,
+                ))
+            leading = PROTECTED.match(source)
+            if (leading and leading.group() not in result
+                    and invalid_translation(source, result)):
+                separator = re.match(r'[.,:;!?]*\s*', source[leading.end():]).group()
+                restored = leading.group() + separator + result
+                if not invalid_translation(source, restored):
+                    result = restored
             if (Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
                     and PROTECTED.search(source)):
                 # Restore tokens ourselves if the model still cannot copy them faithfully.
@@ -521,9 +553,23 @@ class Translations:
                     prefix = re.match(r'^[.,:;!?]+\s*', fragment)
                     separator = prefix.group() if prefix else ''
                     prose = fragment[len(separator):]
-                    return separator + self.models.translate_context(
+                    if not any(char.isalpha() for char in prose):
+                        return fragment
+                    result = normalize_formatting(prose, self.models.translate_context(
                         prose, language, reference, repair=True,
-                    )
+                    ))
+                    if invalid_translation(prose, result):
+                        # Source snippets can cause the model to repeat the full message.
+                        fragment_reference = json.loads(reference)
+                        fragment_reference.pop('source_snippets', None)
+                        fragment_reference['fragment_instruction'] = (
+                            'Translate only the supplied fragment. Do not copy placeholders, '
+                            'line breaks, or other parts of the surrounding message.'
+                        )
+                        result = normalize_formatting(prose, self.models.translate_context(
+                            prose, language, json.dumps(fragment_reference), repair=True,
+                        ))
+                    return separator + result
 
                 result = self.protected_fragments(source, translate_fragment)
         else:
@@ -535,9 +581,11 @@ class Translations:
             if untranslated_prose(source, result, language):
                 result = self.protected_fragments(source, lambda text: translate(text.lower()))
         if source.strip() and not result.strip():
-            raise ValueError(f'Empty machine translation for {source!r}')
+            raise TranslationError(f'Empty machine translation for {source!r}')
+        if INVALID_XML.search(result):
+            raise TranslationError(f'Translation contains invalid XML characters: {source!r}')
         if Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result)):
-            raise ValueError(
+            raise TranslationError(
                 f'Translation changed formatting tokens: {source!r}; '
                 f'expected {PROTECTED.findall(source)!r}, received {PROTECTED.findall(result)!r}'
             )
@@ -565,7 +613,8 @@ class Translations:
         groups = {}
         seen = set()
         for source, context in requests:
-            if not source.strip() or self.is_project_name(source):
+            if (not any(char.isalpha() for char in PROTECTED.sub('', source))
+                    or self.is_project_name(source)):
                 continue
             key = self.cache_context(source, language, context)
             if (source, key) in seen:
@@ -576,7 +625,7 @@ class Translations:
                 (language, key, source),
             ).fetchone()
             if (row and not untranslated_prose(source, row[0], language)
-                    and Counter(PROTECTED.findall(source)) == Counter(PROTECTED.findall(row[0]))):
+                    and not invalid_translation(source, row[0])):
                 continue
             reference = self.reference(source, context)
             data = json.loads(reference)
@@ -601,9 +650,11 @@ class Translations:
                     continue
                 rows = []
                 for (source, reference), result in zip(batch, results):
+                    if isinstance(result, str):
+                        result = normalize_formatting(source, result)
                     if (not isinstance(result, str) or not result.strip()
                             or untranslated_prose(source, result, language)
-                            or Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))):
+                            or invalid_translation(source, result)):
                         continue
                     _, key = lookup[source, reference]
                     rows.append((language, key, source, result))
@@ -769,7 +820,12 @@ def translate_po(template, existing, destination, language, translations):
         unresolved = False
         records = []
         for key, source, context in selected:
-            result = translations.translate(source, language, context)
+            try:
+                result = translations.translate(source, language, context)
+            except TranslationError as error:
+                LOGGER.warning('%s: %s; entry remains fuzzy', language, error)
+                result = source
+                unresolved = True
             if key is None:
                 entry.msgstr = result
             else:
@@ -901,7 +957,12 @@ def translate_ts(path, language, translations):
         unresolved = False
         records = []
         for form, context in selected:
-            form.text = translations.translate(source, language, context)
+            try:
+                form.text = translations.translate(source, language, context)
+            except TranslationError as error:
+                LOGGER.warning('%s: %s; entry remains unfinished', language, error)
+                form.text = source
+                unresolved = True
             records.append((source, language, context, form.text))
             unresolved |= untranslated_prose(source, form.text, language)
         if unresolved:

@@ -5,11 +5,13 @@
 """Check deterministic formatting recovery and graceful interruption."""
 from contextlib import redirect_stderr
 import io
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -89,10 +91,10 @@ class RecoveryTests(unittest.TestCase):
     def test_missing_chinese_placeholder_is_restored_after_full_retries(self):
         self.models.translate_context.return_value = '操作菜单'
         self.assertEqual(self.translations.translate('%1 actions', 'zh_CN'), '%1 操作菜单')
-        self.assertEqual(self.models.translate_context.call_count, 3)
-        self.assertEqual(self.models.translate_context.call_args.args[0], 'actions')
+        self.assertEqual(self.models.translate_context.call_count, 2)
+        self.assertEqual(self.models.translate_context.call_args.args[0], '%1 actions')
         self.assertEqual(self.translations.translate('%1 actions', 'zh_CN'), '%1 操作菜单')
-        self.assertEqual(self.models.translate_context.call_count, 3)
+        self.assertEqual(self.models.translate_context.call_count, 2)
 
     def test_lock_screen_error_keeps_dynamic_error_placeholder(self):
         source = '%1. Try again or cancel to return to the lock screen.'
@@ -107,6 +109,127 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'expected.*received'):
             self.translations.translate('Container %1', 'es')
         self.assertIsNone(self.translations.db.execute('SELECT result FROM translations').fetchone())
+
+    def test_added_code_quotes_around_source_identifier_are_removed(self):
+        source = 'Desktop-file basename ending in .desktop for menu integration.'
+        self.models.translate_context.return_value = '以 `.desktop` 结尾的桌面文件基本名称，用于菜单集成。'
+        expected = '以 .desktop 结尾的桌面文件基本名称，用于菜单集成。'
+        self.assertEqual(self.translations.translate(source, 'zh_CN'), expected)
+        self.models.translate_context.assert_called_once()
+        self.assertEqual(self.translations.translate(source, 'zh_CN'), expected)
+        self.models.translate_context.assert_called_once()
+
+    def test_added_code_quotes_are_normalized_before_batch_validation(self):
+        source = 'Desktop-file basename ending in .desktop for menu integration.'
+        self.models.batched.return_value = ['以 `.desktop` 结尾的名称。', '打开']
+        self.translations.prefetch([(source, 'Details'), ('Open', 'Details')], 'zh_CN')
+        self.assertEqual(self.translations.translate(source, 'zh_CN', 'Details'), '以 .desktop 结尾的名称。')
+        self.models.translate_context.assert_not_called()
+
+    def test_original_code_quotes_and_unmatched_identifiers_remain_protected(self):
+        source = 'Open `.desktop` files with %1.'
+        result = '用 %1 打开 `.desktop` 文件。'
+        self.assertEqual(tool.normalize_formatting(source, result), result)
+        self.assertFalse(tool.invalid_translation(source, result))
+        changed = '用 %1 打开 `.service` 文件。'
+        self.assertEqual(tool.normalize_formatting(source, changed), changed)
+        self.assertTrue(tool.invalid_translation(source, changed))
+        plain = 'Open .desktop files.'
+        unrelated = '打开 `.service` 文件。'
+        self.assertEqual(tool.normalize_formatting(plain, unrelated), unrelated)
+        self.assertTrue(tool.invalid_translation(plain, unrelated))
+
+    def test_qt_duration_placeholders_do_not_consume_unit_letters(self):
+        self.assertEqual(tool.PROTECTED.findall('%1d %2h'), ['%1', '%2'])
+        self.assertEqual(tool.PROTECTED.findall('%1T %2A'), ['%1', '%2'])
+        self.models.translate_context.return_value = '%1天 %2小时'
+        self.assertEqual(self.translations.translate('%1d %2h', 'zh_CN'), '%1天 %2小时')
+
+    def test_dropped_leading_duration_quantity_is_restored_without_splitting_units(self):
+        self.models.translate_context.return_value = '天%2小时'
+        self.assertEqual(self.translations.translate('%1d %2h', 'zh_CN'), '%1天%2小时')
+        self.assertEqual(self.models.translate_context.call_count, 2)
+        self.assertEqual(self.models.translate_context.call_args.args[0], '%1d %2h')
+
+    def test_literal_percentages_are_not_printf_tokens(self):
+        source = 'Scale GTK text from 50% to 300%.'
+        self.assertEqual(tool.PROTECTED.findall(source), ['%', '%'])
+        self.models.translate_context.return_value = 'Escalar el texto GTK del 50% al 300%.'
+        self.assertEqual(self.translations.translate(source, 'es'), self.models.translate_context.return_value)
+        self.assertEqual(tool.PROTECTED.findall('%s %.2f %02d %1$s %%'),
+                         ['%s', '%.2f', '%02d', '%1$s', '%%'])
+
+    def test_punctuation_only_strings_do_not_reach_model_or_batch(self):
+        self.assertEqual(self.translations.translate(', ', 'zh_CN'), ', ')
+        self.translations.prefetch([(', ', 'Details')], 'zh_CN')
+        self.models.translate_context.assert_not_called()
+        self.models.batched.assert_not_called()
+
+    def test_fragment_retries_without_source_snippets_if_context_leaks_tokens(self):
+        source = "A file named '%1' already exists!\n This action will overwrite '%1'."
+        def translate(text, language, reference, **kwargs):
+            data = json.loads(reference)
+            if not data.get('fragment_instruction'):
+                return "文件 %1 %1\n覆盖 %1 %1"
+            return {'A file named': '名为', "' already exists!": "' 的文件已存在！",
+                    'This action will overwrite': '此操作将覆盖', "'.": "'。"}.get(text, '文件')
+        self.models.translate_context.side_effect = translate
+        result = self.translations.translate(source, 'zh_CN')
+        self.assertEqual(tool.PROTECTED.findall(result), ['%1', '\n', '%1'])
+        self.assertTrue(any('fragment_instruction' in call.args[2]
+                            for call in self.models.translate_context.call_args_list))
+
+    def test_invalid_xml_cache_is_bypassed_and_full_response_retried(self):
+        source = 'The selected archive format is not supported.'
+        key = self.translations.cache_context(source, 'de', '')
+        self.translations.db.execute('INSERT INTO translations VALUES (?, ?, ?, ?)',
+                                     ('de', key, source, 'ArchiverPage\x04'))
+        self.models.translate_context.side_effect = ['ArchiverPage\x04', 'Das Archivformat wird nicht unterstützt.']
+        self.assertEqual(self.translations.translate(source, 'de'), 'Das Archivformat wird nicht unterstützt.')
+        self.assertEqual(self.models.translate_context.call_count, 2)
+
+    def test_invalid_xml_batch_results_are_not_cached(self):
+        self.models.batched.return_value = ['ArchiverPage\x04', 'Öffnen']
+        self.translations.prefetch([('Runtime', 'Details'), ('Open', 'Details')], 'de')
+        self.assertEqual(self.translations.translate('Runtime', 'de', 'Details'), 'Übersetzung')
+        self.models.translate_context.assert_called_once()
+        self.assertEqual(self.translations.translate('Open', 'de', 'Details'), 'Öffnen')
+
+    def test_bad_qt_entry_remains_unfinished_and_other_entries_continue(self):
+        path = self.root / 'messages.ts'
+        path.write_text('<TS><context><name>Details</name>'
+                        '<message><source>Broken entry</source><translation type="unfinished"/></message>'
+                        '<message><source>Good entry</source><translation type="unfinished"/></message>'
+                        '</context></TS>')
+        self.models.batch_size = 1
+        self.models.translate_context.side_effect = lambda text, *a, **k: (
+            'ArchiverPage\x04' if text == 'Broken entry' else 'Guter Eintrag')
+        with self.assertLogs(tool.LOGGER, level='WARNING'):
+            self.assertEqual(tool.translate_ts(path, 'de', self.translations), 1)
+        messages = ET.parse(path).findall('.//message')
+        self.assertEqual(messages[0].find('translation').get('type'), 'unfinished')
+        self.assertEqual(messages[0].findtext('translation'), 'Broken entry')
+        self.assertEqual(messages[1].findtext('translation'), 'Guter Eintrag')
+        self.assertIsNone(self.translations.db.execute(
+            'SELECT result FROM translations WHERE source=?', ('Broken entry',)).fetchone())
+
+    def test_bad_gettext_entry_remains_fuzzy_and_other_entries_continue(self):
+        template = self.root / 'messages.pot'
+        catalog = tool.polib.POFile()
+        catalog.metadata = {'Content-Type': 'text/plain; charset=UTF-8'}
+        for source in ['Broken entry', 'Good entry']:
+            catalog.append(tool.polib.POEntry(msgid=source, msgstr=''))
+        catalog.save(str(template))
+        self.models.batch_size = 1
+        self.models.translate_context.side_effect = lambda text, *a, **k: (
+            'Ausgabe |' if text == 'Broken entry' else 'Guter Eintrag')
+        output = self.root / 'de.po'
+        with self.assertLogs(tool.LOGGER, level='WARNING'):
+            self.assertEqual(tool.translate_po(template, self.root / 'missing.po', output,
+                                                'de', self.translations), 1)
+        translated = tool.polib.pofile(str(output))
+        self.assertIn('fuzzy', translated.find('Broken entry').flags)
+        self.assertEqual(translated.find('Good entry').msgstr, 'Guter Eintrag')
 
     def test_entrypoint_returns_interrupt_status_without_traceback(self):
         errors = io.StringIO()
