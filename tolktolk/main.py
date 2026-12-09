@@ -36,6 +36,8 @@ from babel.messages.plurals import get_plural
 from defusedxml.ElementTree import parse as parse_xml
 
 from . import __appname__, __version__, security
+from .contextual import ContextualModels
+from .contexts import RepositoryContext
 
 LOGGER = logging.getLogger(__appname__)
 
@@ -45,6 +47,18 @@ DEFAULT_CONFIG = (
 )
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'tolktolk'
 INDEX = 'https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json'
+OPUS_SPANISH_REVISION = '452971fec59e5a4093f8630e55022909dc5beceb'
+OPUS_SPANISH_URL = (
+    'https://huggingface.co/CristianRojaas/opus-mt-en-es-ct2-int8/resolve/'
+    + OPUS_SPANISH_REVISION + '/'
+)
+OPUS_SPANISH_FILES = {
+    'config.json': '72901fbd8abd89fb5cf4a388f26fc681f5c4c58a1e1a88b30b879f107270e7ee',
+    'model.bin': '30c5c2de08329c61860777fbe471e2dd413f64adbde543b2848b5ac3b5d6f865',
+    'shared_vocabulary.json': '5d57da3a8899ca0a45f085eff04c41553d784a981544702996001911b9dd0af1',
+    'source.spm': '4dd547c24816a335e7b0b2e63376a8f1b3cbfc671eda5ab808dd44fdadaa8791',
+    'target.spm': 'e236ee6d866b635c0142114f8647f39831f9d92534aa2aad75c942f6a78ad0e3',
+}
 INCLUDE = 'include("${CMAKE_CURRENT_SOURCE_DIR}/translations/Translations.cmake" OPTIONAL)'
 SOURCE_SUFFIXES = {'.cpp', '.cc', '.cxx', '.h', '.hpp', '.qml', '.js'}
 # Preserve formatting tokens byte for byte, including Qt and printf placeholders.
@@ -52,7 +66,7 @@ PROTECTED = re.compile(
     r'https?://[^\s<>"\']+|<[^>]+>|&(?:#\d+|#x[\da-fA-F]+|\w+);|'
     r'%(?:(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?'
     r'[hljztL]*[diuoxXfFeEgGaAcsp]|L?[1-9]\d*|L?n|%)|'
-    r'\{[^{}]*\}|`[^`]*`|[\n\r\t]|&(?=\w)'
+    r'\{[^{}]*\}|`[^`]*`|[\n\r\t]|&|\|'
 )
 KEYWORDS = [
     'i18n:1', 'i18nc:1c,2', 'i18np:1,2', 'i18ncp:1c,2,3',
@@ -192,6 +206,20 @@ def _sentencepiece_tokenizer(model_root):
     return encode, tokenizer.decode
 
 
+def _marian_tokenizer(model_root):
+    """Use Marian's separate source/target vocabularies and source EOS token."""
+    import sentencepiece  # pylint: disable=import-outside-toplevel
+
+    source = sentencepiece.SentencePieceProcessor(model_file=str(model_root / 'source.spm'))
+    target = sentencepiece.SentencePieceProcessor(model_file=str(model_root / 'target.spm'))
+
+    def encode(text):
+        """Encode a Marian input, including its required end-of-sentence marker."""
+        return source.encode(text, out_type=str) + ['</s>']
+
+    return encode, target.decode
+
+
 def _bpe_tokenizer(model_root, code):
     """Return Moses and BPE encoding and decoding functions for a model."""
     # Load tokenizer libraries only when the selected model needs them.
@@ -223,9 +251,12 @@ def _model_translator(model_root, language, code):
     import ctranslate2  # pylint: disable=import-outside-toplevel
 
     translator = ctranslate2.Translator(
-        str(model_root / 'model'), device='cpu', compute_type='int8'
+        str(model_root / 'model' if (model_root / 'model').is_dir() else model_root),
+        device='cpu', compute_type='int8'
     )
-    if (model_root / 'sentencepiece.model').is_file():
+    if (model_root / 'source.spm').is_file() and (model_root / 'target.spm').is_file():
+        encode, decode = _marian_tokenizer(model_root)
+    elif (model_root / 'sentencepiece.model').is_file():
         encode, decode = _sentencepiece_tokenizer(model_root)
     elif (model_root / 'bpe.model').is_file():
         encode, decode = _bpe_tokenizer(model_root, code)
@@ -245,7 +276,7 @@ def _model_translator(model_root, language, code):
 
 
 class LocalModels:
-    """Run Argos model packages directly with the CPU CTranslate2 runtime."""
+    """Run local translation models with the CPU CTranslate2 runtime."""
     def __init__(self):
         """Initialize the model index and loaded translator cache."""
         self.index = None
@@ -269,15 +300,42 @@ class LocalModels:
             return None
         if code in self.models:
             return self.models[code]
-        destination = CACHE / 'models' / code
-        metadata_files = list(destination.glob('*/metadata.json'))
-        if not metadata_files:
-            self._install_model(language, code, destination)
+        if code == 'es':
+            model_root = CACHE / 'models/opus-en-es' / OPUS_SPANISH_REVISION
+            if not model_root.exists():
+                self._install_spanish_model(model_root)
+        else:
+            destination = CACHE / 'models' / code
             metadata_files = list(destination.glob('*/metadata.json'))
+            if not metadata_files:
+                self._install_model(language, code, destination)
+                metadata_files = list(destination.glob('*/metadata.json'))
+            model_root = metadata_files[0].parent
         # Bound memory use independently of the number of configured languages.
         self.models.clear()
-        self.models[code] = _model_translator(metadata_files[0].parent, language, code)
+        self.models[code] = _model_translator(model_root, language, code)
         return self.models[code]
+
+    def _install_spanish_model(self, destination):
+        """Install a pinned OPUS-MT model only after all file checksums match."""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        LOGGER.info('Downloading OPUS-MT English → Spanish model (first run only)...')
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
+            stage = Path(temporary) / 'model'
+            stage.mkdir()
+            for name, expected in OPUS_SPANISH_FILES.items():
+                path = stage / name
+                with security.open_https(OPUS_SPANISH_URL + name, timeout=120) as response, path.open(
+                    'wb'
+                ) as output:
+                    security.copy_limited(response, output, security.MAX_MODEL_BYTES)
+                digest = hashlib.sha256()
+                with path.open('rb') as downloaded:
+                    for chunk in iter(lambda: downloaded.read(1024 * 1024), b''):
+                        digest.update(chunk)
+                if digest.hexdigest() != expected:
+                    raise ValueError(f'OPUS-MT model checksum mismatch: {name}')
+            stage.replace(destination)
 
     def _install_model(self, language, code, destination):
         """Download and validate an English-to-language model before caching it."""
@@ -303,6 +361,30 @@ class LocalModels:
             unpacked.replace(destination)
 
 
+def untranslated_prose(source, result, language):
+    """Flag unchanged English phrases, excluding names, acronyms, and token-only text."""
+    if source.strip().casefold() != result.strip().casefold():
+        return False
+    if Locale.parse(language.split('@')[0]).language == 'en':
+        return False
+    text = PROTECTED.sub('', source).strip()
+    # Paths, MIME types, command options, and API examples are not prose.
+    if re.fullmatch(r'[\w~@%+.-]*(?:[/\\][\w~@%+.-]+)+', text):
+        return False
+    if re.fullmatch(r'[\w./+-]+(?:\s+--[\w-]+(?:=[^\s]+)?)+', text):
+        return False
+    if re.fullmatch(r'[a-z0-9]+(?:[-_][a-z0-9]+)+(?:\s+[a-z0-9]+(?:[-_][a-z0-9]+)+)*', text):
+        return False
+    prose = re.sub(r'\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\([^()\n]*\)', '', text)
+    prose = re.sub(r'\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+', '', prose)
+    prose = re.sub(r'\b[A-Za-z_]*[a-z][A-Z]\w*\b', '', prose)
+    if not prose.strip(' \t\n/|,;'):
+        return False
+    words = re.findall(r"[A-Za-z]+(?:[-'][A-Za-z]+)*", text)
+    words = [word for word in words if len(word) > 1]
+    return len(words) > 1 and any(word.islower() for word in words)
+
+
 class Translations:
     """Cache machine translations while preserving message formatting tokens."""
     def __init__(self, models):
@@ -318,35 +400,150 @@ class Translations:
             'PRIMARY KEY(language, context, source))'
         )
         self.models = models
+        self.contextual = bool(getattr(type(models), 'contextual', False))
+        self.repository_context = None
+
+    def set_repository(self, repo, sources):
+        """Capture the application and relevant code before translating its catalogs."""
+        if self.contextual:
+            self.repository_context = RepositoryContext(repo, sources)
+
+    def add_hint(self, source, context, *, locations=(), comment=''):
+        if self.repository_context is not None:
+            self.repository_context.add_hint(source, context, locations=locations, comment=comment)
+
+    def reference(self, source, context):
+        if self.repository_context is None:
+            return json.dumps({'domain': 'Nitrux Linux desktop software', 'context': context})
+        return self.repository_context.describe(source, context)
+
+    def cache_context(self, source, language, context):
+        if not self.contextual:
+            return context
+        data = [self.models.identity, language, self.reference(source, context)]
+        return 'contextual:' + hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+    @staticmethod
+    def _records(comment):
+        for line in comment.splitlines():
+            if line.startswith('TolkTolk records: '):
+                try:
+                    records = json.loads(line.removeprefix('TolkTolk records: '))
+                    if (isinstance(records, list) and all(
+                        isinstance(item, list) and len(item) == 2
+                        and all(isinstance(value, str) for value in item) for item in records
+                    )):
+                        return records
+                except ValueError:
+                    pass
+        return []
+
+    def plural_context(self, context, language, index):
+        if not self.contextual:
+            return context
+        rule = gettext.c2py(get_plural(Locale.parse(language.split('@')[0])).plural_expr)
+        count = next((n for n in [1, 0, *range(2, 201), 1000000] if rule(n) == index), index)
+        return context + f'\x1fPlural form {index}; representative count {count}; locale {language}'
+
+    def needs_refresh(self, source, result, language, context, comment):
+        """Refresh owned machine output, preserving values edited after generation."""
+        if not self.contextual:
+            return False
+        key = self.cache_context(source, language, context)
+        digest = hashlib.sha256(result.encode()).hexdigest()
+        records = self._records(comment)
+        if records:
+            owned = [record for record in records if record[0] == digest]
+            invalid_format = Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+            return bool(owned) and ([digest, key] not in owned or invalid_format)
+        current = self.db.execute(
+            'SELECT result FROM translations WHERE language=? AND context=? AND source=?',
+            (language, key, source),
+        ).fetchone()
+        if current is not None and current[0] == result:
+            return Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+        legacy_context = context.split('\x1f', 1)[0]
+        legacy = self.db.execute(
+            'SELECT result FROM translations WHERE language=? AND context=? AND source=?',
+            (language, legacy_context, source),
+        ).fetchone()
+        return legacy is not None and legacy[0] == result
+
+    def machine_comment(self, comment, records, preserved=()):
+        """Record each generated value and its model/context identity."""
+        marker = 'Machine translated by TolkTolk.'
+        if not self.contextual:
+            return comment if marker in comment else (comment + '\n' + marker).strip()
+        previous = self._records(comment)
+        updated = [[hashlib.sha256(result.encode()).hexdigest(),
+                    self.cache_context(source, language, context)]
+                   for source, language, context, result in records]
+        # Keep ownership of untouched plural forms without claiming manually edited values.
+        hashes = {hashlib.sha256(result.encode()).hexdigest() for result in preserved}
+        updated.extend(record for record in previous if record[0] in hashes and record not in updated)
+        lines = [line for line in comment.splitlines() if not line.startswith('TolkTolk records: ')]
+        if marker not in comment:
+            lines.append(marker)
+        lines.append('TolkTolk records: ' + json.dumps(sorted(updated)))
+        return '\n'.join(lines).strip()
 
     def translate(self, source, language, context=''):
-        """Return a cached or new translation while preserving formatting tokens."""
+        """Translate with UI context, caching by model, locale, and context fingerprint."""
+        if not source.strip():
+            return source
+        cache_context = self.cache_context(source, language, context)
         row = self.db.execute(
             'SELECT result FROM translations WHERE language=? AND context=? AND source=?',
-            (language, context, source),
+            (language, cache_context, source),
         ).fetchone()
-        if row:
+        if (row and not untranslated_prose(source, row[0], language)
+                and Counter(PROTECTED.findall(source)) == Counter(PROTECTED.findall(row[0]))):
             return row[0]
         translate = self.models.ensure(language)
         if translate is None:
             result = source
+        elif self.contextual:
+            reference = self.reference(source, context)
+            result = self.models.translate_context(source, language, reference)
+            if (Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+                    or untranslated_prose(source, result, language)):
+                result = self.models.translate_context(source, language, reference, repair=True)
         else:
-            # Try complete sentences first, retaining their grammatical context.
             candidate = translate(source) if source.strip() else source
             if Counter(PROTECTED.findall(source)) == Counter(PROTECTED.findall(candidate)):
                 result = candidate
             else:
                 result = self.protected_fragments(source, translate)
+            if untranslated_prose(source, result, language):
+                result = self.protected_fragments(source, lambda text: translate(text.lower()))
         if source.strip() and not result.strip():
             raise ValueError(f'Empty machine translation for {source!r}')
         if Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result)):
             raise ValueError(f'Translation changed formatting tokens: {source!r}')
+        if untranslated_prose(source, result, language):
+            self.db.execute(
+                'DELETE FROM translations WHERE language=? AND context=? AND source=?',
+                (language, cache_context, source),
+            )
+            self.db.commit()
+            LOGGER.warning('%s: model left prose untranslated; will retry: %r', language, source)
+            return source
         self.db.execute(
             'INSERT OR REPLACE INTO translations VALUES (?, ?, ?, ?)',
-            (language, context, source, result),
+            (language, cache_context, source, result),
         )
         self.db.commit()
         return result
+
+    def needs_retry(self, source, result, language, context=''):
+        """Recognize unchanged prose whose catalog value matches our cached output."""
+        if not untranslated_prose(source, result, language):
+            return False
+        row = self.db.execute(
+            'SELECT result FROM translations WHERE language=? AND context=? AND source=?',
+            (language, context, source),
+        ).fetchone()
+        return row is not None and row[0] == result
 
     def protected_fragments(self, source, translate):
         """Translate text between protected tokens without modifying those tokens."""
@@ -451,22 +648,54 @@ def translate_po(template, existing, destination, language, translations):
         witnesses.setdefault(plural_function(n), n)
     changed = 0
     for entry in catalog:
-        if entry.obsolete or entry.translated():
+        if entry.obsolete:
             continue
+        base_context = entry.msgctxt or ''
+        translations.add_hint(entry.msgid, base_context,
+                              locations=entry.occurrences, comment=entry.comment)
         if entry.msgid_plural:
+            translations.add_hint(entry.msgid_plural, base_context,
+                                  locations=entry.occurrences, comment=entry.comment)
+        machine = 'Machine translated by TolkTolk.' in entry.tcomment
+
+        def needs_retry(source, result, context):
+            if translations.contextual:
+                return translations.needs_refresh(source, result, language, context, entry.tcomment)
+            return (untranslated_prose(source, result, language)
+                    and (machine or translations.needs_retry(source, result, language, context)))
+
+        if entry.msgid_plural:
+            values = []
             for index in range(plural.num_plurals):
                 key = index if index in entry.msgstr_plural else str(index)
-                if 'fuzzy' not in entry.flags and entry.msgstr_plural.get(key):
-                    continue
                 source = entry.msgid if witnesses.get(index) == 1 else entry.msgid_plural
-                entry.msgstr_plural[key] = translations.translate(
-                    source, language, entry.msgctxt or ''
-                )
+                context = translations.plural_context(base_context, language, index)
+                values.append((key, source, context, entry.msgstr_plural.get(key, '')))
         else:
-            entry.msgstr = translations.translate(entry.msgid, language, entry.msgctxt or '')
+            values = [(None, entry.msgid, base_context, entry.msgstr)]
+        if entry.translated() and not any(needs_retry(src, result, ctx)
+                                         for _, src, ctx, result in values):
+            continue
+        unresolved = False
+        records = []
+        preserved = []
+        for key, source, context, existing in values:
+            if (entry.msgid_plural and 'fuzzy' not in entry.flags and existing
+                    and not needs_retry(source, existing, context)):
+                preserved.append(existing)
+                continue
+            result = translations.translate(source, language, context)
+            if key is None:
+                entry.msgstr = result
+            else:
+                entry.msgstr_plural[key] = result
+            records.append((source, language, context, result))
+            unresolved |= untranslated_prose(source, result, language)
         entry.flags = [flag for flag in entry.flags if flag != 'fuzzy']
-        entry.tcomment = (entry.tcomment + '\nMachine translated by TolkTolk.').strip()
-        changed += 1
+        if unresolved:
+            entry.flags.append('fuzzy')
+        entry.tcomment = translations.machine_comment(entry.tcomment, records, preserved)
+        changed += int(not unresolved)
     catalog.save(str(destination))
     return changed
 
@@ -542,20 +771,54 @@ def translate_ts(path, language, translations):
                 continue
             if translation is None:
                 translation = ET.SubElement(message, 'translation', {'type': 'unfinished'})
-            if translation.get('type') != 'unfinished' and (translation.text or list(translation)):
+            if (translations is None and translation.get('type') != 'unfinished'
+                    and (translation.text or list(translation))):
                 continue
             source = message.findtext('source', '')
             cache_context = name + '\x04' + message.findtext('comment', '')
-            if message.get('numerus') == 'yes':
-                forms = translation.findall('numerusform')
-                if not forms:
-                    raise ValueError(f'{path}: Qt did not supply plural forms for {source!r}')
-                for form in forms:
-                    form.text = translations.translate(source, language, cache_context)
+            original_comment = message.findtext('translatorcomment', '')
+            machine = 'Machine translated by TolkTolk.' in original_comment
+            translations.add_hint(source, cache_context,
+                                  comment=message.findtext('extracomment', ''))
+
+            def needs_retry(result, context):
+                if translations.contextual:
+                    return translations.needs_refresh(source, result, language, context, original_comment)
+                return (untranslated_prose(source, result, language)
+                        and (machine or translations.needs_retry(source, result, language, context)))
+
+            finished = translation.get('type') != 'unfinished' and bool(
+                translation.text or list(translation)
+            )
+            numerus = message.get('numerus') == 'yes'
+            forms = translation.findall('numerusform') if numerus else [translation]
+            contexts = [translations.plural_context(cache_context, language, index)
+                        if numerus else cache_context for index in range(len(forms))]
+            if finished and not any(needs_retry(form.text or '', context)
+                                    for form, context in zip(forms, contexts)):
+                continue
+            if not forms:
+                raise ValueError(f'{path}: Qt did not supply plural forms for {source!r}')
+            unresolved = False
+            records = []
+            preserved = []
+            for form, context in zip(forms, contexts):
+                if finished and not needs_retry(form.text or '', context):
+                    preserved.append(form.text or '')
+                    continue
+                form.text = translations.translate(source, language, context)
+                records.append((source, language, context, form.text))
+                unresolved |= untranslated_prose(source, form.text, language)
+            if unresolved:
+                translation.set('type', 'unfinished')
             else:
-                translation.text = translations.translate(source, language, cache_context)
-            translation.attrib.pop('type', None)
-            changed += 1
+                translation.attrib.pop('type', None)
+            comment = message.find('translatorcomment')
+            if comment is None:
+                comment = ET.Element('translatorcomment')
+                message.insert(list(message).index(translation), comment)
+            comment.text = translations.machine_comment(original_comment, records, preserved)
+            changed += int(not unresolved)
     ET.indent(tree, space='    ')
     tree.write(path, encoding='utf-8', xml_declaration=True)
     return changed
@@ -731,6 +994,7 @@ def _publish_catalogs(repo, languages, outputs, stage):
 def generate(repo, languages, translations, inspected):
     """Generate and validate translations before writing a repository's output files."""
     sources, _, has_gettext, has_qt = inspected
+    translations.set_repository(repo, sources)
     with tempfile.TemporaryDirectory(prefix='tolktolk-') as temporary:
         stage = Path(temporary)
         outputs = {}
@@ -802,14 +1066,26 @@ def _report_inspections(inspected):
 def main():
     """Parse command options and inspect repositories or generate their translations."""
     parser = argparse.ArgumentParser(prog=__appname__, description=__doc__)
-    parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument(
+        'config_path', nargs='?', type=Path, metavar='CONFIG',
+        help=f'Configuration file (default: {DEFAULT_CONFIG})',
+    )
+    parser.add_argument('--config', type=Path, help='Configuration file (alternative to CONFIG)')
     parser.add_argument(
         '--check',
         action='store_true',
         help='Inspect selected repositories without downloading models or editing repositories',
     )
     args = parser.parse_args()
-    languages, repositories = configuration(args.config.resolve())
+    if args.config_path is not None and args.config is not None:
+        parser.error('Specify the configuration file either as CONFIG or with --config, not both')
+    config_path = (args.config_path or args.config or DEFAULT_CONFIG).resolve()
+    if not config_path.is_file():
+        parser.error(
+            f'Configuration file not found: {config_path}. '
+            'Create it or select an existing file with CONFIG or --config CONFIG.'
+        )
+    languages, repositories = configuration(config_path)
     for tool in ['git', 'xgettext', 'msgmerge', 'msgfmt']:
         if not shutil.which(tool):
             raise RuntimeError(f'Required executable is unavailable: {tool}')
@@ -817,23 +1093,27 @@ def main():
     if args.check:
         _report_inspections(inspected)
         return
-    with lock():
-        models = LocalModels()
-        # Fail unsupported languages before changing any selected repository.
+    with lock(), ContextualModels(CACHE) as models:
+        for language in languages:
+            models.validate_language(language)
+        # Load the shared model before changing any selected repository.
         for language in languages:
             models.ensure(language)
         translations = Translations(models)
-        failures = []
-        for repo in repositories:
-            LOGGER.info('%s:', repo.name)
-            try:
-                generate(repo, languages, translations, inspected[repo])
-            except (OSError, ValueError, RuntimeError, ET.ParseError) as error:
-                failures.append(repo.name)
-                LOGGER.error('%s: %s', repo.name, error)
-        if failures:
-            raise RuntimeError('Failed repositories: ' + ', '.join(failures))
-        LOGGER.info('Translations generated. Build and install the selected applications normally.')
+        try:
+            failures = []
+            for repo in repositories:
+                LOGGER.info('%s:', repo.name)
+                try:
+                    generate(repo, languages, translations, inspected[repo])
+                except (OSError, ValueError, RuntimeError, ET.ParseError) as error:
+                    failures.append(repo.name)
+                    LOGGER.error('%s: %s', repo.name, error)
+            if failures:
+                raise RuntimeError('Failed repositories: ' + ', '.join(failures))
+            LOGGER.info('Translations generated. Build and install the selected applications normally.')
+        finally:
+            translations.db.close()
 
 
 def configure_logging():

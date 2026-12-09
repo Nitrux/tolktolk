@@ -1,25 +1,30 @@
 # TolkTolk | [![License](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause)
 
 <p align="center">
-  <img width="128" height="128" src="https://raw.githubusercontent.com/Nitrux/luv-icon-theme/refs/heads/master/Luv/apps/64/cala-qml-language.svg">
+  <img width="128" height="128" src="https://raw.githubusercontent.com/Nitrux/luv-icon-theme/refs/heads/master/Luv/apps/64/cala-qml-language.svg" alt="TolkTolk icon">
 </p>
 
-# Introduction
+## Introduction
 
-TolkTolk is a command-line tool for generating application translations in Nitrux.
+TolkTolk is a command-line tool for generating and maintaining application translations in Nitrux. It extracts translatable messages from C++ and QML source files, translates new or modified strings locally, and preserves existing translations. After validation and compilation, TolkTolk outputs gettext (`.po`/`.mo`) and Qt (`.ts`/`.qm`) catalogs together with the CMake support each application requires.
 
-The utility extracts C++ and QML messages, translates new or changed messages locally, and preserves existing translations.
+Translation runs locally without API credentials. TolkTolk uses [HY-MT1.5-7B](https://github.com/Tencent-Hunyuan/HY-MT) with application and source context to generate translations. The first run downloads the 4.62 GB model and, on Linux x86-64 or ARM64, `llama.cpp` if needed. Models and translation caches reside in `$XDG_CACHE_HOME/tolktolk`, defaulting to `~/.cache/tolktolk`.
 
-It validates and compiles the catalogs, generating gettext (`.po`/`.mo`) and Qt (`.ts`/`.qm`) files together with the CMake support needed by each application.
+Recorded machine translations refresh automatically when the model or context changes, while manual edits remain intact. Use `TOLKTOLK_MODEL` and `TOLKTOLK_LLAMA_SERVER` to select local alternatives, or pass `--check` to inspect repositories without loading the model. TolkTolk reports failed repositories with a nonzero exit status.
+
+> [!IMPORTANT]
+> Language availability depends on the model, and machine translation can require linguistic review.
 
 ## Requirements
 
-- Python 3.10 and newer.
-- [pipx](https://pipx.pypa.io/).
+- Python 3.10 or newer
+- [pipx](https://pipx.pypa.io/)
 
-### Runtime Requirements
+### Runtime Dependencies
 
-```
+Ensure the following system packages are installed:
+
+```text
 gettext
 git
 libgssapi-krb5-2
@@ -29,103 +34,102 @@ libkrb5-3
 libkrb5support0
 ```
 
-GNU gettext must provide `xgettext`, `msgmerge`, and `msgfmt`. pipx installs the Python dependencies and Qt Linguist tools automatically.
+GNU `gettext` must provide `xgettext`, `msgmerge`, and `msgfmt`. `pipx` installs the Python dependencies and Qt Linguist tools automatically.
 
-# Installation
+## Installation
 
-To install TolkTolk, we recommend using `pipx`.
+Install TolkTolk using `pipx`.
 
-## Single-user
+### Single-user
 
 ```sh
-pipx install git+https://github.com/Nitrux/tolktolk.git
+pipx install git+[https://github.com/Nitrux/tolktolk.git](https://github.com/Nitrux/tolktolk.git)
 ```
 
 > [!NOTE]
-> pipx installs `tolktolk` to `$HOME/.local/bin`. Run `pipx ensurepath` to add this directory to `$PATH`.
+> `pipx` installs `tolktolk` to `$HOME/.local/bin`. Run `pipx ensurepath` to add this directory to `$PATH`.
 
-## System-wide
+### System-wide
 
 ```sh
-sudo pipx install --global git+https://github.com/Nitrux/tolktolk.git
+sudo pipx install --global git+[https://github.com/Nitrux/tolktolk.git](https://github.com/Nitrux/tolktolk.git)
 ```
 
-# Uninstallation
+## Uninstallation
 
-To uninstall TolkTolk, do the following.
-
-## Single-user
+### Single-user
 
 ```sh
 pipx uninstall tolktolk
 ```
 
-## System-wide
+### System-wide
 
 ```sh
 sudo pipx uninstall --global tolktolk
 ```
 
-# Usage
+## Usage
 
-To use TolkTolk, check the commands below.
+Run TolkTolk whenever application strings change. Successful runs add or update the translation catalogs, build and loading support, and necessary `.gitignore` exceptions. Build and install the applications normally afterward.
 
-- `tolktolk` → Generate translations for the configured repositories and languages.
-  - `--config` → Specify the configuration file.
-  - `--check` → Inspect repositories without modifying them.
+### Options
 
-## Configuration
+| Argument / Flag | Description |
+| :--- | :--- |
+| `CONFIG` or `--config CONFIG` | Specify the path to a JSON configuration file. |
+| `--check` | Inspect repositories without modifying files or loading the translation model. |
 
-Create `~/.config/tolktolk/config.json` to choose the languages and repositories:
-
-```json
-{
-  "languages": ["es", "de", "fr", "pt_BR"],
-  "repositories": ["~/GitHub/Nitrux/maui-index", "~/GitHub/Nitrux/nuts-cpp", "~/GitHub/Nitrux/qmlogout"]
-}
-```
-
-The default location is `$XDG_CONFIG_HOME/tolktolk/config.json` when set. 
-
-Use `--config` to specify another file.
-
-## Examples
+### Examples
 
 ```sh
+# Run with the default configuration
 tolktolk
 
+# Inspect repositories without making changes
 tolktolk --check
+tolktolk --check /path/to/config.json
 
+# Run with a custom configuration file
 tolktolk --config /path/to/config.json
-
 tolktolk --config /path/to/config.json --check
 ```
 
-Run TolkTolk whenever application strings change. Successful runs add the translation catalogs, build/loading support, and necessary Git ignore exceptions. Build and install the applications normally afterward.
+## Configuration
 
-The first run downloads the required local models from the [Argos model index](https://github.com/argosopentech/argospm-index). 
+Create `~/.config/tolktolk/config.json` (or `$XDG_CONFIG_HOME/tolktolk/config.json` when set) to configure target languages and repositories:
 
-Subsequent runs reuse the models and cached translations from `~/.cache/tolktolk`, or `$XDG_CACHE_HOME/tolktolk`. 
+```json
+{
+  "languages": [
+    "es",
+    "de",
+    "fr",
+    "pt_BR"
+  ],
+  "repositories": [
+    "~/GitHub/Nitrux/maui-index",
+    "~/GitHub/Nitrux/nuts-cpp",
+    "~/GitHub/Nitrux/qmlogout"
+  ]
+}
+```
 
-Translation runs locally without API credentials.
+### Environment Variables
 
-> [!NOTE]
-> Language availability depends on the models, and machine translation can require linguistic review.
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `TOLKTOLK_MODEL` | Path to a local translation model. | HY-MT1.5-7B (auto-downloaded) |
+| `TOLKTOLK_LLAMA_SERVER` | Path to a local `llama-server` executable. | Downloaded `llama.cpp` |
+| `XDG_CONFIG_HOME` | Base directory for user configuration files. | `~/.config` |
+| `XDG_CACHE_HOME` | Base directory for cached models and translations. | `~/.cache` |
 
-Removing a configured language retains its existing catalogs, and unchanged inputs produce no changes.
-
-Failed repositories are reported with a nonzero exit status.
-
-# Licensing
+## Licensing
 
 The license for this repository and its contents is **BSD-3-Clause**.
 
-# Issues
+## Issues
 
-If you find problems with the contents of this repository, please create an issue and use the **🐞 Bug report** template.
-
-## Submitting a bug report
-
-Before submitting a bug, you should look at the [existing bug reports]([url](https://github.com/Nitrux/nx-apphub/issues)) to verify that no one has reported the bug already.
+If you find problems with the contents of this repository, create an issue using the **🐞 Bug report** template. Before submitting a report, check the [existing bug reports](https://github.com/Nitrux/tolktolk/issues) to verify that no one has reported the bug already.
 
 ©2026 Nitrux Latinoamericana S.C.

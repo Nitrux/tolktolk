@@ -21,12 +21,16 @@ endfunction()
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/tolktolk_@RESOURCE@.qrc")
     _tolktolk_translation_targets("${CMAKE_CURRENT_SOURCE_DIR}" translation_targets)
     qt6_add_resources(translation_resources "${CMAKE_CURRENT_LIST_DIR}/tolktolk_@RESOURCE@.qrc")
+    # Compile the generated resource in the directory that owns its build rule.
+    add_library(tolktolk_resources_@RESOURCE@ OBJECT ${translation_resources})
+    target_link_libraries(tolktolk_resources_@RESOURCE@ PRIVATE Qt6::Core)
+    set_target_properties(tolktolk_resources_@RESOURCE@ PROPERTIES POSITION_INDEPENDENT_CODE ON)
     foreach(target IN LISTS translation_targets)
         get_target_property(target_type "${target}" TYPE)
         get_target_property(target_links "${target}" LINK_LIBRARIES)
         if(target_type MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY|STATIC_LIBRARY)$"
            AND target_links MATCHES "Qt6::|MauiKit|KF6::")
-            target_sources("${target}" PRIVATE ${translation_resources}
+            target_sources("${target}" PRIVATE $<TARGET_OBJECTS:tolktolk_resources_@RESOURCE@>
                 "${CMAKE_CURRENT_LIST_DIR}/translator.cpp")
         endif()
     endforeach()

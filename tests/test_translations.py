@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -124,6 +125,24 @@ Item {
         self.assertEqual(tool.Counter(tool.PROTECTED.findall(source)), tool.Counter(tool.PROTECTED.findall(result)))
         self.assertIn('Abrir', result)
         self.assertEqual(self.translations.translate(source, 'es'), result)
+
+    def test_literal_ampersand_translation(self):
+        source = 'Graphics & Photography'
+        for candidate in ('Gráficos &Fotografía', 'Gráficos y Fotografía'):
+            def translate(text):
+                return {
+                    source: candidate, 'Graphics': 'Gráficos', 'Photography': 'Fotografía',
+                }[text]
+
+            with self.subTest(candidate=candidate), patch.object(
+                self.translations.models, 'ensure', return_value=translate,
+            ):
+                self.translations.db.execute('DELETE FROM translations')
+                result = self.translations.translate(source, 'es')
+                expected = candidate if '&' in candidate else 'Gráficos & Fotografía'
+                self.assertEqual(result, expected)
+                self.assertEqual(self.translations.translate(source, 'es'), expected)
+                self.assertEqual(tool.PROTECTED.findall(result), ['&'])
 
     def test_failed_compilation_does_not_publish(self):
         inspected = tool.inspect_repo(self.repo)
