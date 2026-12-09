@@ -37,12 +37,12 @@ class CliTests(unittest.TestCase):
         for arguments in cases:
             with self.subTest(arguments=arguments), \
                     patch.object(sys, 'argv', ['tolktolk', *arguments]), \
-                    patch.object(tool, 'configuration', return_value=(['es'], [])) as config, \
+                    patch.object(tool, 'configuration', return_value=(['es'], [], {})) as config, \
                     patch.object(tool.shutil, 'which', return_value='/tool'), \
                     patch.object(tool, '_report_inspections') as report, \
-                    patch.object(tool, 'LocalModels') as models:
+                    patch.object(tool, 'ContextualModels') as models:
                 tool.main()
-                config.assert_called_once_with(self.config.resolve())
+                config.assert_called_once_with(self.config.resolve(), with_inference=True)
                 report.assert_called_once_with({})
                 models.assert_not_called()
 

@@ -36,7 +36,7 @@ from babel.messages.plurals import get_plural
 from defusedxml.ElementTree import parse as parse_xml
 
 from . import __appname__, __version__, security
-from .contextual import ContextualModels
+from .contextual import ContextualModels, inference_options
 from .contexts import RepositoryContext
 
 LOGGER = logging.getLogger(__appname__)
@@ -455,13 +455,15 @@ class Translations:
         if records:
             owned = [record for record in records if record[0] == digest]
             invalid_format = Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
-            return bool(owned) and ([digest, key] not in owned or invalid_format)
+            invalid_name = self.is_project_name(source) and result != source
+            return bool(owned) and ([digest, key] not in owned or invalid_format or invalid_name)
         current = self.db.execute(
             'SELECT result FROM translations WHERE language=? AND context=? AND source=?',
             (language, key, source),
         ).fetchone()
         if current is not None and current[0] == result:
-            return Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+            return (Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+                    or (self.is_project_name(source) and result != source))
         legacy_context = context.split('\x1f', 1)[0]
         legacy = self.db.execute(
             'SELECT result FROM translations WHERE language=? AND context=? AND source=?',
@@ -487,9 +489,13 @@ class Translations:
         lines.append('TolkTolk records: ' + json.dumps(sorted(updated)))
         return '\n'.join(lines).strip()
 
+    def is_project_name(self, source):
+        return (self.contextual and self.repository_context is not None
+                and source.casefold() in self.repository_context.project_names)
+
     def translate(self, source, language, context=''):
         """Translate with UI context, caching by model, locale, and context fingerprint."""
-        if not source.strip():
+        if not source.strip() or self.is_project_name(source):
             return source
         cache_context = self.cache_context(source, language, context)
         row = self.db.execute(
@@ -508,6 +514,18 @@ class Translations:
             if (Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
                     or untranslated_prose(source, result, language)):
                 result = self.models.translate_context(source, language, reference, repair=True)
+            if (Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))
+                    and PROTECTED.search(source)):
+                # Restore tokens ourselves if the model still cannot copy them faithfully.
+                def translate_fragment(fragment):
+                    prefix = re.match(r'^[.,:;!?]+\s*', fragment)
+                    separator = prefix.group() if prefix else ''
+                    prose = fragment[len(separator):]
+                    return separator + self.models.translate_context(
+                        prose, language, reference, repair=True,
+                    )
+
+                result = self.protected_fragments(source, translate_fragment)
         else:
             candidate = translate(source) if source.strip() else source
             if Counter(PROTECTED.findall(source)) == Counter(PROTECTED.findall(candidate)):
@@ -519,7 +537,10 @@ class Translations:
         if source.strip() and not result.strip():
             raise ValueError(f'Empty machine translation for {source!r}')
         if Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result)):
-            raise ValueError(f'Translation changed formatting tokens: {source!r}')
+            raise ValueError(
+                f'Translation changed formatting tokens: {source!r}; '
+                f'expected {PROTECTED.findall(source)!r}, received {PROTECTED.findall(result)!r}'
+            )
         if untranslated_prose(source, result, language):
             self.db.execute(
                 'DELETE FROM translations WHERE language=? AND context=? AND source=?',
@@ -534,6 +555,61 @@ class Translations:
         )
         self.db.commit()
         return result
+
+    def prefetch(self, requests, language):
+        """Batch uncached related entries; leave invalid results for individual repair."""
+        if (not self.contextual or getattr(self.models, 'batch_size', 1) == 1
+                or not callable(getattr(type(self.models), 'translate_batch', None))
+                or Locale.parse(language.split('@')[0]).language == 'en'):
+            return
+        groups = {}
+        seen = set()
+        for source, context in requests:
+            if not source.strip() or self.is_project_name(source):
+                continue
+            key = self.cache_context(source, language, context)
+            if (source, key) in seen:
+                continue
+            seen.add((source, key))
+            row = self.db.execute(
+                'SELECT result FROM translations WHERE language=? AND context=? AND source=?',
+                (language, key, source),
+            ).fetchone()
+            if (row and not untranslated_prose(source, row[0], language)
+                    and Counter(PROTECTED.findall(source)) == Counter(PROTECTED.findall(row[0]))):
+                continue
+            reference = self.reference(source, context)
+            data = json.loads(reference)
+            component = context.split('\x1f', 1)[0].split('\x04', 1)[0]
+            snippets = data.get('source_snippets', [])
+            if snippets:
+                component = snippets[0]['file']
+            groups.setdefault(component, []).append((source, context, key, reference))
+        for entries in groups.values():
+            lookup = {(source, reference): (context, key)
+                      for source, context, key, reference in entries}
+            items = [(source, reference) for source, _, _, reference in entries]
+            for batch in self.models.batches(items):
+                if len(batch) < 2:
+                    continue
+                try:
+                    results = self.models.translate_batch(batch, language)
+                    if len(results) != len(batch):
+                        raise RuntimeError('Batch returned an incorrect number of translations')
+                except (OSError, ValueError, RuntimeError) as error:
+                    LOGGER.warning('Batch translation failed; retrying entries individually: %s', error)
+                    continue
+                rows = []
+                for (source, reference), result in zip(batch, results):
+                    if (not isinstance(result, str) or not result.strip()
+                            or untranslated_prose(source, result, language)
+                            or Counter(PROTECTED.findall(source)) != Counter(PROTECTED.findall(result))):
+                        continue
+                    _, key = lookup[source, reference]
+                    rows.append((language, key, source, result))
+                if rows:
+                    self.db.executemany('INSERT OR REPLACE INTO translations VALUES (?, ?, ?, ?)', rows)
+                    self.db.commit()
 
     def needs_retry(self, source, result, language, context=''):
         """Recognize unchanged prose whose catalog value matches our cached output."""
@@ -647,6 +723,8 @@ def translate_po(template, existing, destination, language, translations):
     for n in [1, 0, *range(2, 1001), 1000000]:
         witnesses.setdefault(plural_function(n), n)
     changed = 0
+    plans = []
+    requests = []
     for entry in catalog:
         if entry.obsolete:
             continue
@@ -676,14 +754,21 @@ def translate_po(template, existing, destination, language, translations):
         if entry.translated() and not any(needs_retry(src, result, ctx)
                                          for _, src, ctx, result in values):
             continue
-        unresolved = False
-        records = []
+        selected = []
         preserved = []
         for key, source, context, existing in values:
             if (entry.msgid_plural and 'fuzzy' not in entry.flags and existing
                     and not needs_retry(source, existing, context)):
                 preserved.append(existing)
                 continue
+            selected.append((key, source, context))
+            requests.append((source, context))
+        plans.append((entry, selected, preserved))
+    translations.prefetch(requests, language)
+    for entry, selected, preserved in plans:
+        unresolved = False
+        records = []
+        for key, source, context in selected:
             result = translations.translate(source, language, context)
             if key is None:
                 entry.msgstr = result
@@ -763,6 +848,8 @@ def translate_ts(path, language, translations):
     tree = parse_xml(path)
     root = tree.getroot()
     changed = 0
+    plans = []
+    requests = []
     for context in root.findall('context'):
         name = context.findtext('name', '')
         for message in context.findall('message'):
@@ -799,26 +886,34 @@ def translate_ts(path, language, translations):
                 continue
             if not forms:
                 raise ValueError(f'{path}: Qt did not supply plural forms for {source!r}')
-            unresolved = False
-            records = []
+            selected = []
             preserved = []
             for form, context in zip(forms, contexts):
                 if finished and not needs_retry(form.text or '', context):
                     preserved.append(form.text or '')
                     continue
-                form.text = translations.translate(source, language, context)
-                records.append((source, language, context, form.text))
-                unresolved |= untranslated_prose(source, form.text, language)
-            if unresolved:
-                translation.set('type', 'unfinished')
-            else:
-                translation.attrib.pop('type', None)
-            comment = message.find('translatorcomment')
-            if comment is None:
-                comment = ET.Element('translatorcomment')
-                message.insert(list(message).index(translation), comment)
-            comment.text = translations.machine_comment(original_comment, records, preserved)
-            changed += int(not unresolved)
+                selected.append((form, context))
+                requests.append((source, context))
+            plans.append((message, translation, source, original_comment, selected, preserved))
+    if translations is not None:
+        translations.prefetch(requests, language)
+    for message, translation, source, original_comment, selected, preserved in plans:
+        unresolved = False
+        records = []
+        for form, context in selected:
+            form.text = translations.translate(source, language, context)
+            records.append((source, language, context, form.text))
+            unresolved |= untranslated_prose(source, form.text, language)
+        if unresolved:
+            translation.set('type', 'unfinished')
+        else:
+            translation.attrib.pop('type', None)
+        comment = message.find('translatorcomment')
+        if comment is None:
+            comment = ET.Element('translatorcomment')
+            message.insert(list(message).index(translation), comment)
+        comment.text = translations.machine_comment(original_comment, records, preserved)
+        changed += int(not unresolved)
     ET.indent(tree, space='    ')
     tree.write(path, encoding='utf-8', xml_declaration=True)
     return changed
@@ -1012,11 +1107,13 @@ def generate(repo, languages, translations, inspected):
         _publish_catalogs(repo, languages, outputs, stage)
 
 
-def configuration(path):
+def configuration(path, *, with_inference=False):
     """Validate a user configuration and resolve its languages and repository paths."""
     config = json.loads(path.read_text())
-    if set(config) != {'languages', 'repositories'}:
-        raise ValueError('Configuration must contain only languages and repositories')
+    if (not isinstance(config, dict) or not {'languages', 'repositories'} <= set(config)
+            or set(config) - {'languages', 'repositories', 'inference'}):
+        raise ValueError('Configuration must contain languages and repositories, with optional inference')
+    inference = inference_options(config.get('inference', {}), path.parent)
     if not isinstance(config['languages'], list) or not config['languages']:
         raise ValueError('languages must be a nonempty list of locale codes')
     languages = list(dict.fromkeys(config['languages']))
@@ -1038,7 +1135,7 @@ def configuration(path):
             raise ValueError(f'{repo}: missing CMakeLists.txt')
         if repo not in repositories:
             repositories.append(repo)
-    return languages, repositories
+    return (languages, repositories, inference) if with_inference else (languages, repositories)
 
 
 @contextmanager
@@ -1085,7 +1182,7 @@ def main():
             f'Configuration file not found: {config_path}. '
             'Create it or select an existing file with CONFIG or --config CONFIG.'
         )
-    languages, repositories = configuration(config_path)
+    languages, repositories, inference = configuration(config_path, with_inference=True)
     for tool in ['git', 'xgettext', 'msgmerge', 'msgfmt']:
         if not shutil.which(tool):
             raise RuntimeError(f'Required executable is unavailable: {tool}')
@@ -1093,7 +1190,7 @@ def main():
     if args.check:
         _report_inspections(inspected)
         return
-    with lock(), ContextualModels(CACHE) as models:
+    with lock(), ContextualModels(CACHE, **inference) as models:
         for language in languages:
             models.validate_language(language)
         # Load the shared model before changing any selected repository.
@@ -1135,6 +1232,9 @@ def entrypoint():
     configure_logging()
     try:
         main()
+    except KeyboardInterrupt:
+        LOGGER.info('Translation interrupted.')
+        return 130
     except (OSError, ValueError, RuntimeError) as error:
         LOGGER.error('%s', error)
         return 1

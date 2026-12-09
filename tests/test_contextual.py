@@ -221,7 +221,7 @@ class ContextualTests(unittest.TestCase):
 
     def test_pipe_separator_is_repaired_and_bad_cached_output_is_bypassed(self):
         source = '© %1 Made by Nitrux | Built with MauiKit'
-        bad = '© %1 Hecho por Nitrux Silencio Construido con MauiKit'
+        bad = '© %1 Hecho por Nitrux | Construido con MauiKit'
         good = '© %1 Hecho por Nitrux | Construido con MauiKit'
         context = ''
         key = self.translations.cache_context(source, 'es', context)
@@ -236,14 +236,14 @@ class ContextualTests(unittest.TestCase):
         self.assertEqual(self.models.translate_context.call_count, 2)
 
     def test_lost_pipe_separator_is_rejected_if_repair_fails(self):
-        self.models.translate_context.return_value = 'Hecho por Nitrux Silencio Construido con MauiKit'
+        self.models.translate_context.return_value = 'Hecho por Nitrux | Construido con MauiKit'
         with self.assertRaisesRegex(ValueError, 'formatting tokens'):
             self.translations.translate('Made by Nitrux | Built with MauiKit', 'es')
         self.assertIsNone(self.translations.db.execute('SELECT result FROM translations').fetchone())
 
     def test_completed_gettext_entry_with_lost_separator_is_regenerated(self):
         source = '© %1 Made by Nitrux | Built with MauiKit'
-        bad = '© %1 Hecho por Nitrux Silencio Construido con MauiKit'
+        bad = '© %1 Hecho por Nitrux | Construido con MauiKit'
         good = '© %1 Hecho por Nitrux | Construido con MauiKit'
         path = self.root / 'messages.pot'
         catalog = tool.polib.POFile()
@@ -264,7 +264,7 @@ class ContextualTests(unittest.TestCase):
         self.assertEqual(self.models.translate_context.call_args.args[0], 'Container %1')
 
     def test_bad_format_is_not_cached(self):
-        self.models.translate_context.return_value = 'Contenedor'
+        self.models.translate_context.return_value = 'Contenedor |'
         with self.assertRaisesRegex(ValueError, 'formatting tokens'):
             self.translations.translate('Container %1', 'es', 'Details')
         self.assertIsNone(self.translations.db.execute('SELECT result FROM translations').fetchone())

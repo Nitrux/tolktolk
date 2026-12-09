@@ -20,6 +20,14 @@ class RepositoryContext:
         for source in sorted(sources):
             path = security.repository_path(self.repo, self.repo / source)
             self.sources[str(source)] = path.read_text(errors='replace')
+        self.project_names = set()
+        name_patterns = (
+            r'\bKAboutData\s+\w+\s*\([^;]{0,300}?,\s*(?:i18n|tr|QStringLiteral)\(\s*"([^"\n]+)"',
+            r'\bsetApplicationDisplayName\s*\(\s*(?:(?:i18n|tr|QStringLiteral)\(\s*)?"([^"\n]+)"',
+        )
+        for text in self.sources.values():
+            for pattern in name_patterns:
+                self.project_names.update(name.casefold() for name in re.findall(pattern, text))
         self.description = ''
         readme = security.repository_path(self.repo, self.repo / 'README.md')
         if readme.is_file():
