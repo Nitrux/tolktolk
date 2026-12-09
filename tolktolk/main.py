@@ -794,6 +794,11 @@ def translate_po(template, existing, destination, language, translations):
                     and (machine or translations.needs_retry(source, result, language, context)))
 
         if entry.msgid_plural:
+            # Templates and merged catalogs can retain the source language's forms.
+            entry.msgstr_plural = {
+                index: entry.msgstr_plural.get(index, entry.msgstr_plural.get(str(index), ''))
+                for index in range(plural.num_plurals)
+            }
             values = []
             for index in range(plural.num_plurals):
                 key = index if index in entry.msgstr_plural else str(index)

@@ -219,6 +219,48 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(entry.msgstr_plural, {0: '%n contenedor creado', 1: '%n contenedores creados'})
         self.assertNotIn('fuzzy', entry.flags)
 
+    def test_gettext_single_form_language_discards_template_extra_forms(self):
+        template = self.po([tool.polib.POEntry(
+            msgid='%n file', msgid_plural='%n files', msgstr_plural={0: '', 1: ''},
+        )])
+        self.model.side_effect = lambda text: '%n 个文件'
+        target = self.root / 'zh_CN.po'
+        self.assertEqual(tool.translate_po(template, self.root / 'missing.po', target,
+                                          'zh_CN', self.translations), 1)
+        catalog = tool.polib.pofile(str(target))
+        self.assertIn('nplurals=1', catalog.metadata['Plural-Forms'])
+        self.assertEqual(catalog[0].msgstr_plural, {0: '%n 个文件'})
+        tool.run(['msgfmt', '--check', '--check-format', '-o', self.root / 'zh_CN.mo', target])
+
+    def test_gettext_completed_single_form_merge_preserves_manual_translation(self):
+        template = self.po([tool.polib.POEntry(
+            msgid='%n file', msgid_plural='%n files', msgstr_plural={0: '', 1: ''},
+        )])
+        existing = self.root / 'existing.po'
+        catalog = tool.polib.pofile(str(template))
+        catalog.metadata['Language'] = 'zh_CN'
+        catalog.metadata['Plural-Forms'] = 'nplurals=1; plural=0;'
+        catalog[0].msgstr_plural = {0: '%n 文件（人工翻译）', 1: '%n unused extra form'}
+        catalog.save(str(existing))
+        target = self.root / 'zh_CN.po'
+        self.assertEqual(tool.translate_po(template, existing, target, 'zh_CN', self.translations), 0)
+        self.assertEqual(tool.polib.pofile(str(target))[0].msgstr_plural,
+                         {0: '%n 文件（人工翻译）'})
+        self.model.assert_not_called()
+        tool.run(['msgfmt', '--check', '--check-format', '-o', self.root / 'zh_CN.mo', target])
+
+    def test_gettext_missing_target_plural_forms_are_created(self):
+        template = self.po([tool.polib.POEntry(
+            msgid='%n file', msgid_plural='%n files', msgstr_plural={0: '', 1: ''},
+        )])
+        self.model.side_effect = lambda text: '%n файл'
+        target = self.root / 'ru.po'
+        self.assertEqual(tool.translate_po(template, self.root / 'missing.po', target,
+                                          'ru', self.translations), 1)
+        self.assertEqual(tool.polib.pofile(str(target))[0].msgstr_plural,
+                         {0: '%n файл', 1: '%n файл', 2: '%n файл'})
+        tool.run(['msgfmt', '--check', '--check-format', '-o', self.root / 'ru.mo', target])
+
 
 if __name__ == '__main__':
     unittest.main()

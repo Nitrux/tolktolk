@@ -6,9 +6,14 @@
 
 ## Introduction
 
-TolkTolk is a command-line tool for generating and maintaining application translations in Nitrux. It extracts translatable messages from C++ and QML source files, translates new or modified strings locally, and preserves existing translations. After validation and compilation, TolkTolk outputs gettext (`.po`/`.mo`) and Qt (`.ts`/`.qm`) catalogs together with the CMake support each application requires.
+TolkTolk is a command-line tool for generating and maintaining application translations in Nitrux. Most localization workflows split this work across disconnected tools: build systems handle extraction and compilation, while separate editors, scripts, or cloud APIs translate pre-extracted catalogs one format at a time.
 
-Translation runs locally without API credentials. TolkTolk uses [HY-MT1.5-7B](https://github.com/Tencent-Hunyuan/HY-MT) with application and source context to generate translations. The first run downloads the 4.62 GB model and, on Linux x86-64 or ARM64, `llama.cpp` if needed. 
+TolkTolk unifies the entire pipeline in a single local pass across multiple repositories:
+
+- **One pipeline for gettext and Qt:** Extracts translatable strings from C++ and QML source files, updates `.po` and `.ts` catalogs, and validates and compiles `.mo` and `.qm` binaries in one run.
+- **Self-contained local inference:** Uses [HY-MT1.5-7B](https://github.com/Tencent-Hunyuan/HY-MT) with application and source context to translate offline without API credentials or external daemons. The first run downloads the 4.62 GB model and, on Linux x86-64 or ARM64, `llama.cpp` if needed.
+- **Safe incremental updates:** Preserves manual edits while refreshing recorded machine translations when source strings or context change.
+- **Build-ready repository integration:** Generates the required CMake support and `.gitignore` exceptions so applications build and load translations immediately.
 
 > [!IMPORTANT]
 > Language availability depends on the model, and machine translation can require linguistic review.
@@ -69,15 +74,9 @@ sudo pipx uninstall --global tolktolk
 
 ## Usage
 
-TolkTolk stores models and translation caches in `$XDG_CACHE_HOME/tolktolk` (defaulting to `~/.cache/tolktolk`).
+Run TolkTolk whenever application strings change. Successful runs add or update translation catalogs, CMake build and loading support, and `.gitignore` exceptions, allowing you to build and install applications normally afterward. Pass `--check` to inspect repositories without modifying files or loading the model.
 
-TolkTolk refreshes recorded machine translations when the model or context changes while preserving manual edits. Configure the optional `inference` section in `config.json` to select local models and runtimes or tune performance. 
-
-Pass `--check` to inspect repositories without loading the model. TolkTolk reports failed repositories with a nonzero exit status.
-
-Run TolkTolk whenever application strings change. Successful runs add or update the translation catalogs, build and loading support, and necessary `.gitignore` exceptions. 
-
-Build and install the applications normally afterward.
+TolkTolk caches models and recorded translations in `$XDG_CACHE_HOME/tolktolk` (defaulting to `~/.cache/tolktolk`). When the model or source context changes, it refreshes machine translations while preserving manual edits. Use the optional `inference` section in `config.json` to select local models and runtimes or tune hardware performance. TolkTolk exits with a nonzero status if any repository fails.
 
 ### Options
 
@@ -103,9 +102,7 @@ tolktolk --config /path/to/config.json --check
 
 ## Configuration
 
-Create `~/.config/tolktolk/config.json` (or `$XDG_CONFIG_HOME/tolktolk/config.json` when set) to configure target languages, inference behavior, and repositories.
-
-For example:
+Create `~/.config/tolktolk/config.json` (or `$XDG_CONFIG_HOME/tolktolk/config.json` when set) to configure target languages, inference behavior, and repositories:
 
 ```json
 {
@@ -131,13 +128,13 @@ For example:
 
 ### Inference Settings
 
-All `inference` settings are optional. TolkTolk resolves relative `model` and `server` paths against the directory containing `config.json`. Set `gpu-server` to `true` to download the verified Vulkan GPU build automatically on Linux x86-64 or ARM64. Compatible Vulkan drivers are required; `gpu_layers` controls GPU offloading.
+All `inference` settings are optional. TolkTolk resolves relative `model` and `server` paths against the directory containing `config.json`. Set `gpu-server` to `true` on Linux x86-64 or ARM64 to download the verified Vulkan GPU build automatically (requires compatible Vulkan drivers; `gpu_layers` controls layer offloading).
 
 | Setting | Description | Default |
 | :--- | :--- | :--- |
 | `model` | Path to a local GGUF translation model. | `HY-MT1.5-7B` (auto-downloaded) |
 | `server` | Path or executable name for `llama-server`. | Installed runtime, or auto-downloaded `llama.cpp` |
-| `gpu-server` | Download and use the Vulkan GPU runtime instead of an installed or cached CPU runtime; omit `server` when enabled. | `false` |
+| `gpu-server` | Download and use the Vulkan GPU runtime instead of an installed or cached CPU runtime (omit `server` when enabled). | `false` |
 | `devices` | Array of device names from `llama-server --list-devices`, such as `["Vulkan1"]`. | Automatic selection |
 | `split_mode` | `"none"` for one GPU, `"layer"`, `"row"`, or `"tensor"` (experimental). | Runtime default |
 | `tensor_split` | Nonnegative GPU proportions in device order, such as `[3, 1]`. | Runtime default |
