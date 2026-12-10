@@ -90,7 +90,7 @@ class ThroughputTests(unittest.TestCase):
         _, _, settings = tool.configuration(config, with_inference=True)
         self.assertEqual(settings, {
             'threads': 12, 'gpu_layers': 'all', 'batch_size': 4, 'gpu_server': False,
-            'devices': None, 'split_mode': None, 'tensor_split': None,
+            'devices': None, 'split_mode': None, 'tensor_split': None, 'parallel_requests': 1,
             'model_path': str(self.root / 'models/model.gguf'),
             'server': str(self.root / 'bin/llama-server'),
         })
@@ -99,7 +99,7 @@ class ThroughputTests(unittest.TestCase):
         settings = inference_options({}, self.root)
         self.assertGreater(settings['threads'], 0)
         self.assertEqual(settings['gpu_layers'], 'auto')
-        self.assertEqual(settings['batch_size'], 8)
+        self.assertEqual(settings['batch_size'], 1)
         self.assertIsNone(settings['model_path'])
         self.assertIsNone(settings['server'])
         self.assertEqual(inference_options({'server': 'llama-server'}, self.root)['server'], 'llama-server')
@@ -177,6 +177,47 @@ class ThroughputTests(unittest.TestCase):
             self.assertEqual(tool.translate_ts(path, 'es', self.translations), 2)
         self.assertEqual(self.models.translate_context.call_count, 2)
 
+    def test_first_failed_batch_stops_remaining_groups_languages_and_repositories(self):
+        self.models.batch_size = 2
+        self.models.batch_results = RuntimeError('truncated response')
+        requests = [('Runtime', 'First'), ('Application', 'First'),
+                    ('Open', 'Second'), ('Container %1', 'Second')]
+        with self.assertLogs(tool.LOGGER, level='WARNING') as logs:
+            self.translations.prefetch(requests, 'es')
+        self.assertEqual(len(self.models.batch_calls), 1)
+        self.assertIn('rest of this run', logs.output[0])
+        self.translations.prefetch(requests, 'zh_CN')
+        self.translations.set_repository(self.repo, [Path('Details.qml')])
+        self.translations.prefetch(requests, 'de')
+        self.assertEqual(len(self.models.batch_calls), 1)
+        self.assertEqual(self.translations.translate('Runtime', 'es', 'First'), 'Entorno de ejecución')
+
+    def test_failed_batch_keeps_successful_cached_batches(self):
+        self.models.batch_size = 2
+        calls = 0
+        def translate_batch(items, language):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError('invalid response')
+            return [self.models.values[source] for source, _ in items]
+        self.models.translate_batch = translate_batch
+        with self.assertLogs(tool.LOGGER, level='WARNING'):
+            self.translations.prefetch([(source, 'Details') for source in
+                ['Runtime', 'Application', 'Open', 'Container %1']], 'es')
+        self.assertEqual(calls, 2)
+        self.assertEqual(self.translations.translate('Runtime', 'es', 'Details'), 'Entorno de ejecución')
+        self.models.translate_context.assert_not_called()
+        self.assertEqual(self.translations.translate('Open', 'es', 'Details'), 'Abrir')
+        self.models.translate_context.assert_called_once()
+
+    def test_actual_model_defaults_to_individual_requests_without_cache_invalidation(self):
+        settings = inference_options({}, self.root)
+        default = ContextualModels(self.root / 'other-cache', **settings)
+        batched = ContextualModels(self.root / 'other-cache', batch_size=8)
+        self.assertEqual(default.batch_size, 1)
+        self.assertEqual(default.identity, batched.identity)
+
     def test_batch_size_one_disables_batching(self):
         self.models.batch_size = 1
         path = self.ts([('Runtime', None), ('Application', None)])
@@ -245,7 +286,7 @@ class ThroughputTests(unittest.TestCase):
     def test_batch_response_uses_ids_instead_of_response_order(self):
         model = ContextualModels(self.root / 'other-cache')
         response = {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
-            'translations': {'1': 'Aplicación', '0': 'Entorno de ejecución'},
+            'translations': {'1: Application': 'Aplicación', '0: Runtime': 'Entorno de ejecución'},
         })}}]}
         with patch.object(model, 'ensure', return_value=model), \
                 patch.object(model, '_request', return_value=response):
@@ -257,6 +298,33 @@ class ThroughputTests(unittest.TestCase):
             response['choices'][0]['finish_reason'] = 'length'
             with self.assertRaisesRegex(RuntimeError, 'truncated'):
                 model.translate_batch([('Runtime', '{}'), ('Application', '{}')], 'es')
+
+    def test_batch_ids_bind_response_fields_to_exact_source(self):
+        items = [('Auto-hide', '{}'), ('Icon size', '{}')]
+        prompt = batch_translation_prompt(items, 'es')
+        data = json.loads(prompt.split('Reference context and source strings (JSON encoded):\n')[1])
+        self.assertEqual([entry['id'] for entry in data['entries']], ['0: Auto-hide', '1: Icon size'])
+        model = ContextualModels(self.root / 'other-cache')
+        response = {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+            'translations': {'0: Icon size': 'Tamaño del icono', '1: Auto-hide': 'Ocultar automáticamente'},
+        })}}]}
+        with patch.object(model, 'ensure', return_value=model), \
+                patch.object(model, '_request', return_value=response) as request:
+            with self.assertRaisesRegex(RuntimeError, 'missing or invalid'):
+                model.translate_batch(items, 'es')
+            schema = request.call_args.args[1]['response_format']['json_schema']['schema']
+            self.assertEqual(schema['properties']['translations']['required'],
+                             ['0: Auto-hide', '1: Icon size'])
+
+    def test_batch_duplicate_source_keeps_contexts_distinct(self):
+        model = ContextualModels(self.root / 'other-cache')
+        response = {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+            'translations': {'0: Runtime': 'Entorno de ejecución', '1: Runtime': 'Duración'},
+        })}}]}
+        with patch.object(model, 'ensure', return_value=model), \
+                patch.object(model, '_request', return_value=response):
+            self.assertEqual(model.translate_batch([('Runtime', 'Software'), ('Runtime', 'Media')], 'es'),
+                             ['Entorno de ejecución', 'Duración'])
 
     def test_speed_settings_do_not_invalidate_existing_model_identity(self):
         one = ContextualModels(self.root / 'one', threads=1, batch_size=1, gpu_layers=0)

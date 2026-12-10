@@ -116,7 +116,8 @@ Create `~/.config/tolktolk/config.json` (or `$XDG_CONFIG_HOME/tolktolk/config.js
     "gpu-server": true,
     "threads": 8,
     "gpu_layers": "auto",
-    "batch_size": 8
+    "batch_size": 1,
+    "parallel_requests": 4
   },
   "repositories": [
     "~/GitHub/Nitrux/maui-index",
@@ -125,6 +126,21 @@ Create `~/.config/tolktolk/config.json` (or `$XDG_CONFIG_HOME/tolktolk/config.js
   ]
 }
 ```
+
+### Terminology
+
+Add optional per-language rules to keep loanwords and UI terms consistent:
+
+```json
+"terminology": {
+  "es": {
+    "Dock": {"preferred": "Dock", "context": "Desktop application dock; distinct from a toolbar."},
+    "Toolbar": {"preferred": "Barra de herramientas"}
+  }
+}
+```
+
+Exact source matches, including full phrases, use the preferred text directly; other strings receive matching terms as contextual guidance. Regional locales inherit base-language rules and can override them. Rule changes refresh affected recorded machine translations while preserving manual edits.
 
 ### Inference Settings
 
@@ -140,9 +156,10 @@ All `inference` settings are optional. TolkTolk resolves relative `model` and `s
 | `tensor_split` | Nonnegative GPU proportions in device order, such as `[3, 1]`. | Runtime default |
 | `threads` | Positive CPU thread count (benchmark for your processor). | Up to `8` |
 | `gpu_layers` | `"auto"`, `"all"`, or an integer layer count (`0` forces CPU inference). | `"auto"` |
-| `batch_size` | Maximum related strings per request (`1` to `32`; `1` disables batching). | `8` |
+| `parallel_requests` | Independent inference requests in parallel (`1` to `8`); requires `batch_size: 1`. Each request has its own model context slot. | `1` |
+| `batch_size` | Maximum related strings per request (`1` to `32`; `1` disables batching). | `1` |
 
-Batched requests preserve individual context and formatting checks, falling back to single-string requests if a batch result fails validation. Changing inference performance or device settings does not invalidate cached translations.
+Individual translation requests are the default; increase `parallel_requests` to use concurrent GPU inference without combining strings into one model response. Batching is optional; after a failed batch response, TolkTolk uses individual requests for the rest of the run. Changing inference performance or device settings does not invalidate cached translations.
 
 ### Environment Variables
 

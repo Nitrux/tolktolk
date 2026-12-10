@@ -231,6 +231,63 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn('fuzzy', translated.find('Broken entry').flags)
         self.assertEqual(translated.find('Good entry').msgstr, 'Guter Eintrag')
 
+    def test_api_example_lists_are_preserved_without_model_requests(self):
+        examples = [
+            'CompressedFile.openDir(path) / goUp() / goToRoot()',
+            'CompressedFile.extract(where, directory)',
+            'Document.search(page, text, caseSensitivity) / getText(rect, pageSize, page)',
+            'addCollection(name) / removeCollection(collectionId)',
+            'Accounts.saveCalDavAccount(account) / removeCalDavAccount(url)',
+            'PicInfoModel.editTag(tag, value) / removeTag(tag)',
+        ]
+        for source in examples:
+            with self.subTest(source=source):
+                self.assertEqual(self.translations.translate(source, 'it'), source)
+        self.translations.prefetch([(source, 'API') for source in examples], 'de')
+        self.models.translate_context.assert_not_called()
+        self.models.batched.assert_not_called()
+
+    def test_prose_around_code_references_is_translated_with_identifiers_intact(self):
+        source = 'QIODevice::Append is not supported for GZIP'
+        self.assertEqual(tool.PROTECTED.findall(source), ['QIODevice::Append'])
+        self.models.translate_context.return_value = 'QIODevice::Append n’est pas pris en charge pour GZIP'
+        self.assertEqual(self.translations.translate(source, 'fr'), self.models.translate_context.return_value)
+        self.assertTrue(tool.invalid_translation(source, 'DAQDevice::Append n’est pas pris en charge pour GZIP'))
+        source = 'Use TextField for short, editable values.'
+        self.models.translate_context.return_value = 'Utilisez TextField pour les valeurs courtes et modifiables.'
+        self.assertEqual(self.translations.translate(source, 'fr'), self.models.translate_context.return_value)
+        self.assertTrue(tool.invalid_translation(source, 'Utilisez <Field> pour les valeurs courtes.'))
+        self.assertFalse(tool.invalid_translation(source, '使用TextField输入较短的可编辑值。'))
+        self.assertFalse(tool.invalid_translation('QIODevice::Append is not supported for GZIP',
+                                                 'GZIP不支持QIODevice::Append。'))
+
+    def test_repeated_backticks_only_normalize_verbatim_source_terms(self):
+        source = 'Use Workspace Settings to synchronize window border colors and Vicinae with your theme.'
+        result = 'Utilisez ``Workspace Settings`` pour synchroniser les couleurs et ``Vicinae`` avec votre thème.'
+        normalized = tool.normalize_formatting(source, result)
+        self.assertNotIn('`', normalized)
+        self.assertFalse(tool.invalid_translation(source, normalized))
+        self.assertEqual(tool.normalize_formatting('Use `TextField`.', 'Utilisez ``TextField``.'),
+                         'Utilisez `TextField`.')
+        bad = 'Utilisez ``DifferentField``.'
+        self.assertEqual(tool.normalize_formatting('Use TextField.', bad), bad)
+
+    def test_repair_includes_exact_allowed_tokens_for_unexpected_percentage(self):
+        source = 'Power saver at or below'
+        self.models.translate_context.side_effect = ['Economia de energia abaixo de %', 'Economia de energia quando igual ou inferior a']
+        self.assertEqual(self.translations.translate(source, 'pt_BR'), 'Economia de energia quando igual ou inferior a')
+        reference = json.loads(self.models.translate_context.call_args.args[2])
+        self.assertEqual(reference['formatting_constraints']['required_tokens'], [])
+        self.assertTrue(self.models.translate_context.call_args.kwargs['repair'])
+
+    def test_parenthetical_plural_words_are_not_mistaken_for_api_calls(self):
+        for source in ['file(s)', '%n file(s)', 'Status(es)']:
+            with self.subTest(source=source):
+                self.assertIsNone(tool.CODE_TOKENS.search(source))
+        self.models.translate_context.return_value = '%n archivo(s)'
+        self.assertEqual(self.translations.translate('%n file(s)', 'es'), '%n archivo(s)')
+        self.models.translate_context.assert_called_once()
+
     def test_entrypoint_returns_interrupt_status_without_traceback(self):
         errors = io.StringIO()
         with patch.object(tool, 'main', side_effect=KeyboardInterrupt), \

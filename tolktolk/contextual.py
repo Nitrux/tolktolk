@@ -31,7 +31,7 @@ MODEL_FILE = 'HY-MT1.5-7B-Q4_K_M.gguf'
 MODEL_SHA256 = 'fc87637e4dd29547811a28170770c2ac17725fb7690b7c4aafa4f463c3e77568'
 MODEL_SIZE = 4624649312
 MODEL_URL = f'https://huggingface.co/tencent/HY-MT1.5-7B-GGUF/resolve/{MODEL_REVISION}/{MODEL_FILE}'
-PROMPT_VERSION = 'software-ui-v3'
+PROMPT_VERSION = 'software-ui-v4'
 RUNTIME_VERSION = 'b12977'
 RUNTIME_FILES = {
     'x86_64': ('llama-b12977-bin-ubuntu-x64.tar.gz',
@@ -61,6 +61,18 @@ def file_digest(path):
 
 
 def _translation_instructions(*, repair=False, batch=False):
+    if repair:
+        return (
+            'Translate only the source string into the requested target language.\n'
+            'Return a JSON object with one field named translation containing only the translated text. '
+            'Use reference comments, terminology, and plural-form hints only to interpret the source. '
+            'Do not translate instructions or reference metadata, and do not add explanations, '
+            'application names, dependencies, or neighboring text. '
+            'Keep code identifiers, paths, and formatting placeholders unchanged. '
+            'The formatting_constraints.required_tokens list is exhaustive: keep each token exactly '
+            'as often as listed, and add no new percent signs, placeholders, markup, or line breaks. '
+            'Keep literal code examples unchanged.\n'
+        )
     instructions = (
         'Translate a user-interface string for Nitrux Linux desktop software.\n'
         'Use the application, control, and source-code context to determine the meaning. '
@@ -75,9 +87,11 @@ def _translation_instructions(*, repair=False, batch=False):
     )
     if batch:
         instructions += (
-            'Translate every numbered source independently using its own context. '
+            'Translate every source independently using its own context. '
             'Return a JSON object with one field named translations, containing an object '
-            'mapping each input id to its translated text. Do not omit, combine, or renumber entries. '
+            'mapping each input id to its translated text. Each id includes the exact source text. '
+            'Translate that source, never a neighboring entry or reference material. '
+            'Do not omit, combine, or change ids. '
             'Do not put extra enclosing quotes, code fences, or explanations inside values. '
         )
     else:
@@ -86,11 +100,6 @@ def _translation_instructions(*, repair=False, batch=False):
             'Do not put extra enclosing quotes, code fences, or explanations inside that field. '
         )
     instructions += 'If the source is entirely a technical identifier or example, return it unchanged.\n'
-    if repair:
-        instructions += (
-            'Your previous attempt copied English prose or changed protected formatting. '
-            'Translate the prose using the context and preserve all formatting tokens exactly.\n'
-        )
     return instructions
 
 
@@ -127,9 +136,20 @@ def translation_prompt(source, language, context, *, repair=False):
     locale = Locale.parse(language.split('@')[0])
     target = locale.get_display_name('en')
     instructions = _translation_instructions(repair=repair)
+    try:
+        terms = json.loads(context).get('terminology')
+    except (ValueError, AttributeError):
+        terms = None
+    if terms:
+        instructions += 'Use the preferred terminology in the reference when its described meaning applies.\n'
     return (instructions + '\nReference context (do not translate):\n' + context
             + f'\n\nTarget language and locale: {target} [{language}]\n'
             + 'Source string (JSON encoded):\n' + json.dumps(source, ensure_ascii=False))
+
+
+def _batch_key(index, source):
+    # Source text in the constrained response key anchors generation to its own entry.
+    return f'{index}: {source}'
 
 
 def batch_translation_prompt(items, language):
@@ -153,10 +173,12 @@ def batch_translation_prompt(items, language):
             indices.append(_shared_snippet(snippets, snippet))
         if indices:
             context['source_snippets'] = indices
-        numbered.append({'id': str(index), 'source': source, 'context': context})
+        numbered.append({'id': _batch_key(index, source), 'source': source, 'context': context})
     data = {'shared_context': shared, 'source_snippets': snippets, 'entries': numbered}
     target = Locale.parse(language.split('@')[0]).get_display_name('en')
-    return (_translation_instructions(batch=True)
+    terminology = ('Use each entry\'s preferred terminology when its described meaning applies.\n'
+                   if any(value.get('terminology') for value in references) else '')
+    return (_translation_instructions(batch=True) + terminology
             + f'\nTarget language and locale: {target} [{language}]\n'
             + 'Reference context and source strings (JSON encoded):\n'
             + json.dumps(data, ensure_ascii=False))
@@ -212,13 +234,14 @@ def inference_options(value, directory):
     """Validate JSON inference settings and resolve paths beside their configuration file."""
     if not isinstance(value, dict):
         raise ValueError('inference must be an object')
-    allowed = {'model', 'server', 'gpu-server', 'threads', 'gpu_layers', 'batch_size', 'devices', 'split_mode', 'tensor_split'}
+    allowed = {'model', 'server', 'gpu-server', 'threads', 'gpu_layers', 'batch_size', 'devices', 'split_mode', 'tensor_split', 'parallel_requests'}
     if set(value) - allowed:
         raise ValueError('Unknown inference setting: ' + ', '.join(sorted(set(value) - allowed)))
     options = {
         'threads': _positive_integer(value.get('threads', min(8, os.cpu_count() or 1)), 'inference.threads'),
         'gpu_layers': _gpu_layers(value.get('gpu_layers', 'auto')),
-        'batch_size': _positive_integer(value.get('batch_size', 8), 'inference.batch_size', 32),
+        'batch_size': _positive_integer(value.get('batch_size', 1), 'inference.batch_size', 32),
+        'parallel_requests': _positive_integer(value.get('parallel_requests', 1), 'inference.parallel_requests', 8),
         'gpu_server': _gpu_server_enabled(value.get('gpu-server', False)),
         'model_path': None, 'server': None,
     }
@@ -234,6 +257,8 @@ def inference_options(value, directory):
                 path = Path(directory) / path
             setting = str(path.resolve())
         options[target] = setting
+    if options['parallel_requests'] > 1 and options['batch_size'] != 1:
+        raise ValueError('inference.parallel_requests requires inference.batch_size = 1')
     if options['gpu_server'] and options['server'] is not None:
         raise ValueError('Use either inference.gpu-server or inference.server, not both')
     options['devices'], options['split_mode'], options['tensor_split'] = _gpu_selection(
@@ -246,8 +271,8 @@ class ContextualModels:
     """Own a llama-server process and one model shared by all target locales."""
     contextual = True
 
-    def __init__(self, cache, *, model_path=None, server=None, threads=None, gpu_layers='auto', batch_size=8, gpu_server=False,
-                 devices=None, split_mode=None, tensor_split=None):
+    def __init__(self, cache, *, model_path=None, server=None, threads=None, gpu_layers='auto', batch_size=1, gpu_server=False,
+                 devices=None, split_mode=None, tensor_split=None, parallel_requests=1):
         self.devices, self.split_mode, self.tensor_split = _gpu_selection(devices, split_mode, tensor_split)
         self.cache = Path(cache)
         self.gpu_server = _gpu_server_enabled(gpu_server)
@@ -260,11 +285,15 @@ class ContextualModels:
         self.threads = _positive_integer(threads if threads is not None else min(8, os.cpu_count() or 1), 'inference.threads')
         self.gpu_layers = _gpu_layers(gpu_layers)
         self.batch_size = _positive_integer(batch_size, 'inference.batch_size', 32)
+        self.parallel_requests = _positive_integer(parallel_requests, 'inference.parallel_requests', 8)
+        if self.parallel_requests > 1 and self.batch_size != 1:
+            raise ValueError('inference.parallel_requests requires inference.batch_size = 1')
         self.identity = f'{MODEL_SHA256}:{PROMPT_VERSION}'
         if self.model_path is not None:
             if not self.model_path.is_file():
                 raise ValueError(f'Translation model not found: {self.model_path}')
             self.identity = f'{file_digest(self.model_path)}:{PROMPT_VERSION}'
+        self.closed = False
         self.process = None
         self.log = None
         self.url = None
@@ -403,10 +432,10 @@ class ContextualModels:
             port = reserved.getsockname()[1]
         self.url = f'http://127.0.0.1:{port}'
         self.log = tempfile.TemporaryFile()
-        context_size = '8192' if self.batch_size > 1 else '4096'
+        context_size = str((8192 if self.batch_size > 1 else 4096) * self.parallel_requests)
         arguments = [
             executable, '--model', str(model), '--host', '127.0.0.1', '--port', str(port),
-            '--ctx-size', context_size, '--parallel', '1', '--threads', str(self.threads),
+            '--ctx-size', context_size, '--parallel', str(self.parallel_requests), '--threads', str(self.threads),
             '--gpu-layers', str(self.gpu_layers),
             '--api-key', self.key, '--jinja', '--no-webui',
         ]
@@ -440,6 +469,8 @@ class ContextualModels:
         locale = self.validate_language(language)
         if locale.language == 'en':
             return None
+        if self.closed:
+            raise RuntimeError('Translation server is closed')
         if self.process is None:
             self._start()
         return self
@@ -494,11 +525,11 @@ class ContextualModels:
             return []
         if self.ensure(language) is None:
             return [source for source, _ in items]
-        expected = {str(index) for index in range(len(items))}
+        expected = [_batch_key(index, source) for index, (source, _) in enumerate(items)]
         schema = {'type': 'object', 'properties': {
             'translations': {'type': 'object',
-                             'properties': {key: {'type': 'string'} for key in sorted(expected)},
-                             'required': sorted(expected), 'additionalProperties': False},
+                             'properties': {key: {'type': 'string'} for key in expected},
+                             'required': expected, 'additionalProperties': False},
         }, 'required': ['translations'], 'additionalProperties': False}
         payload = {
             'messages': [{'role': 'user', 'content': batch_translation_prompt(items, language)}],
@@ -514,10 +545,10 @@ class ContextualModels:
             if choice.get('finish_reason') != 'stop':
                 raise RuntimeError('Batch translation did not finish; refusing truncated output')
             results = json.loads(choice['message']['content'])['translations']
-            if (not isinstance(results, dict) or set(results) != expected
+            if (not isinstance(results, dict) or set(results) != set(expected)
                     or any(not isinstance(value, str) or not value.strip() for value in results.values())):
                 raise RuntimeError('Batch translation returned missing or invalid entries')
-            return [results[str(index)].strip() for index in range(len(items))]
+            return [results[key].strip() for key in expected]
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise RuntimeError('Invalid response from batch translation server') from error
         except urllib.error.HTTPError as error:
@@ -525,6 +556,7 @@ class ContextualModels:
             raise RuntimeError(f'Batch translation server: {error.code}: {detail}') from error
 
     def close(self):
+        self.closed = True
         process, self.process = self.process, None
         try:
             if process is not None:
