@@ -207,15 +207,14 @@ def files_for(repo):
 
 
 def inspect_repo(repo):
-    """Validate a MauiKit repository and identify its sources, domains, and translation APIs."""
+    """Identify CMake repository sources, gettext domains, and translation APIs."""
     files = files_for(repo)
     cmake = [name for name in files if name.name == 'CMakeLists.txt' or name.suffix == '.cmake']
     cmake_text = '\n'.join(
         security.repository_path(repo, repo / name).read_text() for name in cmake
     )
-    # Remove line comments so commented-out dependencies do not qualify a repository.
-    if not re.search(r'find_package\s*\(\s*MauiKit', re.sub(r'(?m)#.*$', '', cmake_text), re.I):
-        raise ValueError(f'{repo}: no CMake MauiKit dependency found')
+    if not (repo / 'CMakeLists.txt').is_file():
+        raise ValueError(f'{repo}: missing CMakeLists.txt')
     sources = [name for name in files if name.suffix in SOURCE_SUFFIXES]
     text = '\n'.join(security.repository_path(repo, repo / name).read_text(errors='replace')
         for name in sources)
@@ -226,8 +225,16 @@ def inspect_repo(repo):
         )
     )
     domains.update(re.findall(r'TRANSLATION_DOMAIN\s*=\s*\\?"([\w.-]+)', cmake_text))
+    native_domains = set(re.findall(
+        r'\b(?:bindtextdomain|textdomain)\s*\(\s*"([\w.-]+)"', text,
+    ))
+    if not domains and not native_domains:
+        native_domains.update(re.findall(
+            r'\b(?:dgettext|dcgettext|dngettext|dcngettext)\s*\(\s*"([\w.-]+)"', text,
+        ))
+    domains.update(native_domains)
     domains.discard('')
-    has_gettext = bool(re.search(r'\b(?:i18n\w*|xi18n\w*|ki18n\w*|I18N_\w+)\s*\(', text))
+    has_gettext = bool(re.search(r'\b(?:i18n\w*|xi18n\w*|ki18n\w*|I18N_\w+|gettext|dgettext|dcgettext|ngettext|dngettext|dcngettext)\s*\(', text))
     if has_gettext and not domains:
         raise ValueError(f'{repo}: cannot determine the gettext domain from the source')
     has_qt = bool(
@@ -935,10 +942,17 @@ def extract_gettext(repo, sources, destination, domain):
                 + called_domain
                 + '"'
             )
-        text = re.sub(r'\b(i18nd(?:cp|c|p)?)\s*\(\s*"([\w.-]+)"', domain_call, text)
+        text = re.sub(r'\b(i18nd(?:cp|c|p)?|dgettext|dcgettext|dngettext|dcngettext)\s*\(\s*"([\w.-]+)"', domain_call, text)
         target = sanitized / source
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
+    native_keywords = ['_:1', 'N_:1', 'gettext:1', 'dgettext:2', 'dcgettext:2', 'ngettext:1,2',
+                       'dngettext:2,3', 'dcngettext:2,3']
+    # These wrappers translate Toma's notification arguments at runtime.
+    if any(re.search(r'\b(?:dgettext|dngettext)\s*\(\s*"' + re.escape(domain) + r'"',
+                     (sanitized / source).read_text()) for source in sources):
+        native_keywords += ['translated:1', 'translatedFormat:1', 'translatedPlural:1,2',
+                            'translatedPluralFormat:1,2']
     source_list = destination.parent / 'sources.txt'
     source_list.write_text('\n'.join(str(p) for p in sources) + '\n')
     run(
@@ -947,7 +961,7 @@ def extract_gettext(repo, sources, destination, domain):
             '--language=C++',
             '--from-code=UTF-8',
             '--keyword',
-            *[f'--keyword={keyword}' for keyword in KEYWORDS],
+            *[f'--keyword={keyword}' for keyword in KEYWORDS + native_keywords],
             *[
                 f'--flag={keyword.split(":", maxsplit=1)[0]}:{argument}:kde-format'
                 for keyword in KEYWORDS
@@ -1285,7 +1299,11 @@ def _gettext_catalogs(repo, languages, translations, inspected, stage):
             mo = po.with_suffix('.mo')
             run(['msgfmt', '--check', '--check-format', '-o', mo, po])
             outputs[repo / relative] = po
-            outputs[repo / 'translations/locale' / language / 'LC_MESSAGES' / (domain + '.mo')] = mo
+            # Preserve an existing native gettext install layout (for example Toma).
+            native_mo = repo / 'po' / language / 'LC_MESSAGES' / (domain + '.mo')
+            relative_mo = (native_mo if native_mo.is_file() else
+                           repo / 'translations/locale' / language / 'LC_MESSAGES' / (domain + '.mo'))
+            outputs[relative_mo] = mo
             LOGGER.info('%s/%s: %s updated gettext entries', domain, language, count)
     return outputs
 
